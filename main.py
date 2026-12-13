@@ -1,0 +1,1295 @@
+"""Maidehnless' Borderlands External Mod Manager."""
+
+import json
+import logging
+import sys
+import time
+import traceback
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QInputDialog,
+    QLineEdit,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QStackedWidget,
+    QVBoxLayout,
+)
+
+import games
+import packages as pkg
+from games import GAMES
+from vault import DATA, Vault, modes, save
+from widgets import (
+    STYLE,
+    Browser,
+    Panel,
+    Tile,
+    box,
+    button,
+    game_icon,
+    label,
+    properties_dialog,
+)
+
+logger = logging.getLogger(__name__)
+TITLE = "Maidehnless' Borderlands External Mod Manager"
+TABS = ["Mods", "Browse Mods", "Game Config", "Settings"]
+
+
+def link(url):
+    return lambda: QDesktopServices.openUrl(QUrl(url))
+
+
+def confirm(parent, title, text):
+    return (
+        QMessageBox.question(
+            parent, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        == QMessageBox.Yes
+    )
+
+
+def make_badge(status):
+    color, symbol = {
+        "manual": ("#708093", "–"),
+        "current": ("#6cdbad", "✓"),
+        "update": ("#ffbf43", "↑"),
+        "unknown": ("#e9887d", "!"),
+        "tracked": ("#79c8ff", "↻"),
+    }[status]
+    image = QPixmap(44, 44)
+    image.fill(Qt.transparent)
+    paint = QPainter(image)
+    paint.setRenderHint(QPainter.Antialiasing)
+    paint.setBrush(QColor(color))
+    paint.setPen(Qt.NoPen)
+    paint.drawEllipse(2, 2, 40, 40)
+    paint.setPen(QColor("#12171d"))
+    font = QFont("Segoe UI Symbol")
+    font.setPixelSize(28)
+    font.setBold(True)
+    paint.setFont(font)
+    paint.drawText(image.rect(), Qt.AlignCenter, symbol)
+    paint.end()
+    return QIcon(image)
+
+
+class Window(QMainWindow):
+    def __init__(self, base=DATA, auto=True):
+        super().__init__()
+        self._normal_bounds = None
+        self.base = base
+        self.pref = base / "settings.json"
+        self.backups = base / "Backups"
+        self.backups.mkdir(parents=True, exist_ok=True)
+        self.vaults = {k: Vault(k, base) for k in GAMES}
+        self.prefs = json.loads(self.pref.read_bytes()) if self.pref.exists() else {}
+        self.app = self.prefs.get("last", "49520")
+        self.status = {}
+        self.stopping = False
+        self.jobs = []
+        self.installing = set()
+        self.sessions = {}
+        self.pool = ThreadPoolExecutor(4)
+        self.badges = {
+            s: make_badge(s)
+            for s in ("manual", "tracked", "current", "update", "unknown")
+        }
+        self.setWindowTitle(TITLE)
+        self.setAcceptDrops(True)
+        self.setMinimumSize(960, 645)
+        self.resize(1120, 740)
+        body, col = box(True, gap=0)
+        self.setCentralWidget(body)
+        header, nav = box(False, "bar", 12, 6)
+        self.tiles = {}
+        for k in GAMES:
+            tile = Tile(k, self.select)
+            self.tiles[k] = tile
+            nav.addWidget(tile)
+        nav.addSpacing(16)
+        self.nav = []
+        for i, name in enumerate(TABS):
+            b = button(name, lambda i=i: self.tab(i), "nav")
+            b.setCheckable(True)
+            nav.addWidget(b)
+            self.nav.append(b)
+        nav.addStretch()
+        self.play = button("▶   Play", lambda: self.launch(self.v.p["enabled"]), "main")
+        nav.addWidget(self.play)
+        once = button("▾", self.once)
+        once.setToolTip("Override this launch only")
+        nav.addWidget(once)
+        self.once_button = once
+        col.addWidget(header)
+        self.stack = QStackedWidget()
+        col.addWidget(self.stack, 1)
+        self.mods_page()
+        self.browser = Browser(self)
+        self.stack.addWidget(self.browser)
+        self.config_page()
+        self.settings_page()
+        self.message = label("", "muted")
+        self.message.setContentsMargins(22, 5, 22, 10)
+        col.addWidget(self.message)
+        footer, row = box(False, "bar", 10)
+        row.addWidget(label("MBEMM   v" + pkg.VERSION, "muted"))
+        row.addWidget(button("GitHub", link("https://github.com/" + pkg.SELF), "link"))
+        manager_logs = button("Logs", lambda: self.logs(manager=True))
+        manager_logs.setToolTip("MBEMM logs")
+        row.addWidget(manager_logs)
+        row.addStretch()
+        self.loader_label = label("", "muted")
+        row.addWidget(self.loader_label)
+        row.addWidget(button("GitHub", link("https://github.com/" + pkg.SDK), "link"))
+        row.addWidget(button("?", link(pkg.HOME + "faq/"), "link"))
+        row.addWidget(button("Logs", self.logs))
+        col.addWidget(footer)
+        self.tab(0)
+        self.restore_window()
+        self.tick = QTimer(self, interval=300)
+        self.tick.timeout.connect(self.poll)
+        self.tick.start()
+        if auto:
+            QTimer.singleShot(0, self, self.begin)
+
+    @property
+    def v(self):
+        return self.vaults[self.app]
+
+    def mods_page(self):
+        page, col = box(True, pad=22, gap=14)
+        top, row = box()
+        row.addWidget(label("Mods", "hero"))
+        self.loader = button("", self.toggle_loader)
+        row.addWidget(self.loader)
+        row.addStretch()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter mods…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(230)
+        self.search.textChanged.connect(self.filter)
+        row.addWidget(self.search)
+        row.addWidget(button("Check updates", self.check_mods))
+        self.scan_button = button("Refresh", self.refresh_local)
+        row.addWidget(self.scan_button)
+        row.addWidget(button("＋ Import mod", self.import_dialog, "main"))
+        col.addWidget(top)
+        panels, row = box()
+        self.panels = {}
+        self.counts = {}
+        self.hints = {}
+        self.arrows = {}
+        for active in (False, True):
+            if active:
+                controls, c = box(True)
+                c.addStretch()
+                for on, s in [(True, "→"), (False, "←")]:
+                    b = button(s, lambda on=on: self.move_mods(on), "arrow")
+                    b.setToolTip("Enable selected" if on else "Disable selected")
+                    self.arrows[on] = b
+                    c.addWidget(b)
+                c.addStretch()
+                row.addWidget(controls)
+            card, layout = box(True, "card", 14)
+            title, r = box()
+            r.addWidget(label("Active Mods" if active else "Available Mods", "title"))
+            r.addStretch()
+            self.counts[active] = label("", "eyebrow")
+            r.addWidget(self.counts[active])
+            layout.addWidget(title)
+            w = Panel(self, active)
+            self.panels[active] = w
+            w.itemSelectionChanged.connect(self.selection)
+            layout.addWidget(w, 1)
+            hint = label(
+                "Move a mod here to enable it"
+                if active
+                else "Drop a folder, .zip or .sdkmod here",
+                "muted",
+            )
+            hint.setParent(w.viewport())
+            hint.setAlignment(Qt.AlignCenter)
+            hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self.hints[active] = hint
+            row.addWidget(card, 1)
+        col.addWidget(panels, 1)
+        self.stack.addWidget(page)
+
+    def card(self, col, title, sub, *controls):
+        w, row = box(False, "card", 14)
+        area, lines = box(True, gap=5)
+        lines.addWidget(label(title, "title"))
+        subtitle = label(sub, "muted")
+        subtitle.setWordWrap(True)
+        lines.addWidget(subtitle)
+        row.addWidget(area, 1)
+        for control in controls:
+            row.addWidget(control)
+        col.addWidget(w)
+        return subtitle
+
+    def config_page(self):
+        page, col = box(True, pad=22, gap=14)
+        col.addWidget(label("Game Config", "hero"))
+        self.directory = self.card(
+            col,
+            "Game directory",
+            "",
+            button("Detect", self.detect),
+            button("Browse…", self.browse),
+            button("Advanced detection  ·  Beta", self.advanced),
+        )
+        self.directory.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.key = QLineEdit()
+        self.key.setFixedWidth(150)
+        self.key.setPlaceholderText("Tilde")
+        self.ini_desc = self.card(
+            col, "Console key", "", self.key, button("Save key", self.set_key)
+        )
+        self.dx = button("", self.toggle_dx)
+        self.dx_desc = self.card(
+            col,
+            "Performance and Stability Patch",
+            "",
+            button("GitHub", link("https://github.com/" + pkg.DX), "link"),
+            self.dx,
+        )
+        col.addStretch()
+        self.stack.addWidget(page)
+
+    def settings_page(self):
+        page, col = box(True, pad=22, gap=10)
+        top, row = box()
+        row.addWidget(label("Settings", "hero"))
+        row.addStretch()
+        row.addWidget(button("Game directory…", lambda: self.tab(2)))
+        col.addWidget(top)
+        self.setup = self.card(
+            col,
+            "Profile",
+            "",
+            button("Mod Backup", self.backup),
+            button("Restore Backup", self.restore),
+        )
+        self.card(
+            col,
+            "Mod Manager   ·   v" + pkg.VERSION,
+            "Checks for a newer GitHub release before opening.",
+            button("GitHub", link("https://github.com/" + pkg.SELF), "link"),
+            button(
+                "Open data folder",
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.base))),
+            ),
+        )
+        self.sdk_button = button("", self.toggle_loader)
+        self.sdk_desc = self.card(
+            col,
+            "Mod Loader",
+            "",
+            button("GitHub", link("https://github.com/" + pkg.SDK), "link"),
+            button("Check updates", lambda: self.check_components(self.app, True)),
+            self.sdk_button,
+        )
+        self.card(
+            col,
+            "Export Mod List",
+            "Share repositories and download links as a text file.",
+            button("All mods", lambda: self.export(False)),
+            button("Active only", lambda: self.export(True)),
+        )
+        self.card(
+            col,
+            "Reset Game and Mod Files",
+            "Remove managed files and clear preferences for this profile.",
+            button("Reset profile…", self.reset, "danger"),
+        )
+        col.addStretch()
+        self.stack.addWidget(page)
+
+    def note(self, text):
+        self.message.setToolTip(text)
+        self.message.setText(
+            self.message.fontMetrics().elidedText(
+                text, Qt.ElideRight, self.width() - 55
+            )
+        )
+        logger.info("%s", text)
+
+    def error(self, ex):
+        logger.error("%s", "".join(traceback.format_exception(ex)))
+        self.note(str(ex))
+        box = QMessageBox(QMessageBox.Warning, "MBEMM", str(ex), QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.exec()
+
+    def action(self, fn, msg="", app=None):
+        try:
+            fn()
+            if msg:
+                self.note(msg)
+            return True
+        except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+            self.error(ex)
+            return False
+        finally:
+            if not app or app == self.app:
+                self.refresh()
+
+    def task(self, fn, done, title="", quiet=False, job_id=None):
+        progress = None
+        if title:
+            progress = QProgressDialog(title, None, 0, 0, self)
+            progress.setWindowTitle("MBEMM")
+            progress.setWindowModality(Qt.ApplicationModal)
+            progress.setMinimumDuration(0)
+            progress.show()
+        self.jobs.append((self.pool.submit(fn), done, progress, quiet, job_id))
+
+    def poll(self):
+        for job in self.jobs.copy():
+            f, done, progress, quiet, job_id = job
+            if not f.done():
+                continue
+            self.jobs.remove(job)
+            self.installing.discard(job_id)
+            if progress:
+                progress.close()
+                progress.deleteLater()
+            try:
+                done(f.result())
+            except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+                if quiet:
+                    self.note("Background check skipped • " + str(ex))
+                else:
+                    self.error(ex)
+        for app, (start, seen) in list(self.sessions.items()):
+            if games.running(app):
+                self.sessions[app] = (start, True)
+            elif seen or time.monotonic() - start > 120:
+                del self.sessions[app]
+                self.action(
+                    lambda app=app: self.vaults[app].override(None),
+                    "Restored the pre-launch file state."
+                    if seen
+                    else "Steam launch timed out. Previous mode restored.",
+                    app,
+                )
+
+    def begin(self):
+        for app, v in self.vaults.items():
+            try:
+                v.recover()
+                if (
+                    not v.p.get("mirrored")
+                    and v.p["mods"]
+                    and v.p["temporary"] is None
+                    and not games.running(app)
+                ):
+                    v.change(lambda p: None)
+                if v.p["temporary"] is not None:
+                    if games.running(app):
+                        self.sessions[app] = (time.monotonic(), True)
+                    else:
+                        v.override(None)
+            except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+                self.error(ex)
+        if "last" not in self.prefs:
+            d = QDialog(self)
+            d.setWindowTitle("Select a game")
+            col = QVBoxLayout(d)
+            col.setContentsMargins(22, 22, 22, 22)
+            col.setSpacing(13)
+            col.addWidget(label("M B E M M", "eyebrow"))
+            col.addWidget(label("Choose a game to mod", "hero"))
+            for n, (k, g) in enumerate(GAMES.items()):
+                b = button(g[0], lambda n=n: d.done(n + 1))
+                b.setIcon(game_icon(k))
+                col.addWidget(b)
+            chosen = d.exec()
+            if not chosen:
+                self.close()
+                return
+            self.select(list(GAMES)[chosen - 1], first=True)
+        else:
+            self.refresh()
+        for k, v in self.vaults.items():
+            if v.p["root"]:
+                self.check_components(k)
+                self.check_mods(k, True)
+
+    def select(self, app, first=False):
+        self.app = app
+        self.prefs["last"] = app
+        save(self.pref, self.prefs)
+        self.search.clear()
+        self.note("")
+        setup = not self.v.p["root"]
+        self.tab((0 if first else 3) if setup else self.stack.currentIndex())
+        if setup and not self.detect(False):
+            self.tab(3 if not first else 2)
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Game not located")
+            choice.setText("No Steam installation found. Choose a detection method.")
+            manual = choice.addButton("Browse…", QMessageBox.AcceptRole)
+            advanced = choice.addButton("Advanced detection", QMessageBox.ActionRole)
+            choice.addButton(QMessageBox.Cancel)
+            choice.exec()
+            if choice.clickedButton() == manual:
+                self.browse()
+            elif choice.clickedButton() == advanced:
+                self.advanced()
+            if first and self.v.p["root"]:
+                self.tab(0)
+
+    def tab(self, i):
+        self.stack.setCurrentIndex(i)
+        if i == 0:
+            QTimer.singleShot(0, self, self.filter)
+        for index, b in enumerate(self.nav):
+            b.setChecked(i == index)
+        self.refresh()
+
+    def refresh(self):
+        p = self.v.p
+        for k, tile in self.tiles.items():
+            tile.setChecked(k == self.app)
+        self.setWindowIcon(game_icon(self.app))
+        sdk, dx = modes(p)
+        self.play.setText("▶   Play " + ("modded" if p["enabled"] else "unmodded"))
+        self.play.setEnabled(self.app not in self.sessions)
+        self.once_button.setEnabled(self.play.isEnabled())
+        version = p["sdk"] or "Not installed"
+        self.loader_label.setText(
+            "Mod Loader   "
+            + version
+            + ("   •   " + ("On" if sdk else "Off") if p["sdk"] else "")
+        )
+        for b in (self.loader, self.sdk_button):
+            b.setText(
+                ("Loader on" if sdk else "Loader off") if p["sdk"] else "Install loader"
+            )
+            b.setObjectName("on" if sdk else "")
+            b.style().unpolish(b)
+            b.style().polish(b)
+            b.setToolTip(
+                "Click to disable the loader"
+                if sdk
+                else "Install or restore the loader"
+            )
+        self.directory.setText(p["root"] or "No installation selected")
+        self.scan_button.setToolTip(f"Scan sdk_mods and {self.v.available}")
+        self.dx.setText("Disable" if dx else "Enable")
+        self.dx_desc.setText(
+            "DXVK  "
+            + (p["dx"] or "•  Not installed")
+            + "   /   "
+            + ("On" if dx else "Off")
+            + "   •   32-bit D3D9 and DXGI"
+        )
+        self.setup.setText(
+            (p["detection"] + "   •   " + str(len(p["mods"])) + " downloaded mods")
+            if p["root"]
+            else "Choose a directory in Game Config to finish setup."
+        )
+        self.sdk_desc.setText(
+            "Willow2  " + version + "   •   " + ("Enabled" if sdk else "Disabled")
+        )
+        try:
+            self.key.setText(games.console(self.app))
+            self.ini_desc.setText("WillowGame / Config / WillowInput.ini")
+        except (OSError, ValueError):
+            self.key.clear()
+            self.ini_desc.setText(
+                "ConsoleKey unavailable. Run the game once to create WillowInput.ini."
+            )
+        self.ini_desc.setToolTip(str(games.ini(self.app)))
+        self.fill()
+
+    def fill(self):
+        for active, w in self.panels.items():
+            chosen = {it.data(Qt.UserRole) for it in w.selectedItems()}
+            scroll = w.verticalScrollBar().value()
+            w.clear()
+            for key, m in sorted(
+                self.v.p["mods"].items(), key=lambda i: i[1]["name"].casefold()
+            ):
+                if bool(m["active"]) != active:
+                    continue
+                flag = self.status.get(
+                    (self.app, key, m["hash"]),
+                    "tracked" if m["url"] or m["repo"] else "manual",
+                )
+                ver = "     " + m["version"] if m["version"] else ""
+                item = QListWidgetItem(
+                    self.badges[flag],
+                    m["name"]
+                    + ver
+                    + ("    •    Update available" if flag == "update" else ""),
+                )
+                item.setData(Qt.UserRole, key)
+                desc = {
+                    "manual": "No update source",
+                    "tracked": "Online source linked",
+                    "current": "Up to date",
+                    "unknown": "Check failed or ambiguous source",
+                    "update": "Update available • open Properties",
+                }[flag]
+                item.setToolTip(desc + "\n" + m["file"])
+                w.addItem(item)
+                item.setSelected(key in chosen)
+            w.verticalScrollBar().setValue(scroll)
+        self.filter()
+        self.selection()
+
+    def selection(self):
+        for on, b in self.arrows.items():
+            b.setEnabled(bool(self.panels[not on].selectedItems()))
+
+    def filter(self):
+        for active, w in self.panels.items():
+            count = 0
+            for i in range(w.count()):
+                item = w.item(i)
+                item.setHidden(
+                    self.search.text().casefold() not in item.text().casefold()
+                )
+                count += not item.isHidden()
+            self.counts[active].setText(str(count))
+            self.hints[active].setVisible(w.count() == 0)
+            self.hints[active].setGeometry(w.viewport().rect())
+
+    def restore_window(self):
+        saved = self.prefs.get("window")
+        if not isinstance(saved, dict):
+            return
+        keys = ("x", "y", "width", "height", "border_width", "border_height")
+        if any(type(saved.get(key)) is not int for key in keys):
+            return
+        x, y, width, height, bw, bh = (saved[key] for key in keys)
+        if min(width, height) <= 0 or not (0 <= bw <= 200 and 0 <= bh <= 200):
+            return
+        screens = QApplication.screens()
+        screen = next((s for s in screens if s.name() == saved.get("screen")), None)
+        missing = screen is None
+        screen = screen or QApplication.primaryScreen()
+        if screen is None:
+            return
+        # Qt uses logical pixels. Coordinates are relative to the work area,
+        # so taskbar changes and monitors left of the primary work as expected.
+        area = screen.availableGeometry()
+        self.setScreen(screen)
+        self.resize(
+            min(width, max(1, area.width() - bw)),
+            min(height, max(1, area.height() - bh)),
+        )
+        max_x = max(0, area.width() - self.width() - bw)
+        max_y = max(0, area.height() - self.height() - bh)
+        if missing:
+            x, y = max_x // 2, max_y // 2
+        x, y = max(0, min(x, max_x)), max(0, min(y, max_y))
+        self.move(area.x() + x, area.y() + y)
+        self._normal_bounds = dict(
+            saved,
+            screen=screen.name(),
+            x=x,
+            y=y,
+            width=self.width(),
+            height=self.height(),
+        )
+        if saved.get("maximized") is True:
+            self.setWindowState(Qt.WindowMaximized)
+
+    def remember_normal_bounds(self):
+        if (
+            not self.isVisible()
+            or self.isMaximized()
+            or self.isMinimized()
+            or self.isFullScreen()
+        ):
+            return
+        screen = self.screen()
+        if screen is None:
+            return
+        frame = self.frameGeometry()
+        offset = frame.topLeft() - screen.availableGeometry().topLeft()
+        self._normal_bounds = {
+            "screen": screen.name(),
+            "x": offset.x(),
+            "y": offset.y(),
+            "width": self.width(),
+            "height": self.height(),
+            "border_width": max(0, frame.width() - self.width()),
+            "border_height": max(0, frame.height() - self.height()),
+        }
+
+    def save_window(self):
+        self.remember_normal_bounds()
+        if self._normal_bounds is None:
+            return
+        state = dict(self._normal_bounds, maximized=self.isMaximized())
+        if self.isMaximized() and not self.isMinimized() and self.screen():
+            state["screen"] = self.screen().name()
+        self.prefs["window"] = state
+        try:
+            save(self.pref, self.prefs)
+        except OSError:
+            logger.exception("Could not save window position")
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # Native frame margins settle after the first show event.
+        QTimer.singleShot(0, self, self.remember_normal_bounds)
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self.remember_normal_bounds()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.remember_normal_bounds()
+        if hasattr(self, "hints"):
+            QTimer.singleShot(0, self, self.filter)
+
+    def dragEnterEvent(self, e):
+        if (
+            self.stack.currentIndex() == 0
+            and e.mimeData().hasUrls()
+            and all(u.isLocalFile() for u in e.mimeData().urls())
+        ):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        if self.stack.currentIndex() == 0:
+            self.import_paths(
+                [Path(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
+            )
+            e.acceptProposedAction()
+
+    def refresh_local(self):
+        def scan():
+            active, available, warnings = self.v.refresh_local()
+            self.search.clear()
+            for issue in warnings:
+                logger.warning("Profile %s • %s", self.app, issue)
+            summary = f"Refresh complete   •   Added {active} active and {available} available"
+            if warnings:
+                summary += f"   •   Skipped {len(warnings)} (see MBEMM Logs)"
+            self.note(summary)
+
+        self.action(scan)
+
+    def move_mods(self, on):
+        src = self.panels[not on]
+        row = src.currentRow()
+        keys = [it.data(Qt.UserRole) for it in src.selectedItems() if not it.isHidden()]
+        if not keys:
+            return
+        if self.action(lambda: self.v.activate(keys, on)):
+            self.message.clear()
+            self.message.setToolTip("")
+            logger.info(
+                "Profile %s • %s %s",
+                self.app,
+                "enabled" if on else "disabled",
+                ", ".join(keys),
+            )
+            if src.count():
+                src.setCurrentRow(max(0, min(row, src.count() - 1)))
+            src.setFocus()
+
+    def remove(self, key):
+        if confirm(
+            self,
+            "Delete mod?",
+            "Delete this downloaded mod and its managed files from this profile?",
+        ):
+            self.action(
+                lambda: self.v.change(lambda p: p["mods"].pop(key)), "Mod deleted."
+            )
+
+    def properties(self, key):
+        m = self.v.p["mods"][key]
+        result, fields = properties_dialog(self, m)
+        if not result:
+            return
+        if (
+            not fields["name"]
+            or fields["repo"]
+            and not pkg.repo(fields["repo"])
+            or fields["url"]
+            and not fields["url"].startswith("https://")
+        ):
+            self.error(
+                ValueError(
+                    "Enter a name, a GitHub repository URL or a valid HTTPS link."
+                )
+            )
+            return
+        self.status.pop((self.app, key, m["hash"]), None)
+        if (
+            self.action(
+                lambda: self.v.change(lambda p: p["mods"][key].update(fields)),
+                "Properties saved.",
+            )
+            and result == 2
+            and confirm(
+                self,
+                "Fresh copy",
+                "Replace the current mod contents and disable it? Back up modified files first.",
+            )
+        ):
+            v = self.v
+            m = v.p["mods"][key]
+            self.task(
+                lambda: pkg.download(pkg.candidate(m)),
+                lambda item: self.action(
+                    lambda: v.add([item], key),
+                    "Fresh copy imported as disabled.",
+                    v.app,
+                ),
+                "Downloading replacement…",
+            )
+
+    def import_dialog(self):
+        d = QDialog(self)
+        d.setWindowTitle("Import mod")
+        d.setMinimumWidth(495)
+        col = QVBoxLayout(d)
+        col.setContentsMargins(20, 20, 20, 20)
+        col.setSpacing(14)
+        col.addWidget(label("Import disabled mods", "hero"))
+        col.addWidget(
+            label(
+                "Choose an SDK package or paste a GitHub repository or download link.",
+                "muted",
+            )
+        )
+        line, r = box()
+        r.addWidget(button("Select files…", lambda: d.done(1)))
+        r.addWidget(button("Select folder…", lambda: d.done(2)))
+        col.addWidget(line)
+        url = QLineEdit()
+        url.setPlaceholderText("https://github.com/owner/repository")
+        col.addWidget(url)
+        b = button("Import from link", lambda: d.done(3), "main")
+        b.setDefault(True)
+        col.addWidget(b)
+        choice = d.exec()
+        if choice == 1:
+            paths = QFileDialog.getOpenFileNames(
+                self, "Select mods", "", "SDK mods (*.sdkmod *.zip)"
+            )[0]
+            self.import_paths(list(map(Path, paths)))
+        elif choice == 2:
+            path = QFileDialog.getExistingDirectory(self, "Select a mod folder")
+            if path:
+                self.import_paths([Path(path)])
+        elif choice == 3 and url.text().strip():
+            app = self.app
+
+            def choose(items):
+                item = items[0]
+                if len(items) > 1:
+                    names = [i[0] for i in items]
+                    name, ok = QInputDialog.getItem(
+                        self, "Choose package", "Release assets", names, 0, False
+                    )
+                    if not ok:
+                        return
+                    item = items[names.index(name)]
+                self.task(
+                    lambda: pkg.download(item),
+                    lambda result: self.add(app, [result]),
+                    "Downloading and checking mod…",
+                )
+
+            source = url.text().strip()
+            self.task(lambda: pkg.options(source), choose, "Looking up package…")
+
+    def import_paths(self, paths):
+        if paths:
+            app = self.app
+            self.task(
+                lambda: [pkg.local(path) for path in paths],
+                lambda batch: self.add(app, batch),
+                "Checking mod layout…",
+            )
+
+    def direct(self, url):
+        app = self.app
+        self.task(
+            lambda: pkg.download(pkg.options(url)[0]),
+            lambda item: self.add(app, [item]),
+            "Downloading and checking mod…",
+        )
+
+    def receive(self, app, name, data, url):
+        self.task(
+            lambda: pkg.parse(name, data, url),
+            lambda result: self.add(app, [result]),
+            "Checking download…",
+        )
+
+    def add(self, app, batch):
+        summary = batch[0][0]["name"] if len(batch) == 1 else str(len(batch)) + " mods"
+        self.action(
+            lambda: self.vaults[app].add(batch),
+            f"{summary} added to Available Mods   •   Profile {app}",
+            app,
+        )
+
+    def check_mods(self, app=None, quiet=False):
+        app = app or self.app
+        mods = list(self.vaults[app].p["mods"].items())
+
+        def work():
+            found = {}
+            for key, m in mods:
+                if self.stopping:
+                    break
+                if m["url"] or m["repo"]:
+                    try:
+                        flag = pkg.probe(m)
+                    except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+                        logger.warning("Mod check %s: %s", key, ex)
+                        flag = "unknown"
+                    found[app, key, m["hash"]] = flag
+            return found
+
+        def done(found):
+            self.status.update(found)
+            if app == self.app:
+                self.fill()
+                if not quiet or "update" in found.values():
+                    self.note(
+                        f"Checked {len(found)} sources   •   {list(found.values()).count('update')} updates   •   {list(found.values()).count('unknown')} unavailable"
+                    )
+
+        if not quiet:
+            self.note("Checking linked mods…")
+        self.task(work, done, quiet=quiet)
+
+    def set_root(self, root, method, app=None):
+        app = app or self.app
+        v = self.vaults[app]
+        if (
+            v.p["root"]
+            and Path(v.p["root"]) != Path(root)
+            and not confirm(
+                self,
+                "Move installation?",
+                f"Move managed files from {v.p['root']} to {root}?",
+            )
+        ):
+            return
+        if (
+            self.action(
+                lambda: v.configure(
+                    root=str(games.game_root(app, root)), detection=method
+                ),
+                "Game directory saved • " + str(root),
+                app,
+            )
+            and not v.p["sdk"]
+        ):
+            self.component(app, "sdk", True)
+
+    def detect(self, warn=True):
+        root = games.detect(self.app)
+        if root:
+            self.set_root(root, "Steam")
+            return bool(self.v.p["root"])
+        if warn:
+            self.note("Steam installation not found. Try Browse or Advanced detection.")
+        return False
+
+    def browse(self):
+        root = QFileDialog.getExistingDirectory(
+            self, "Choose the game root", self.v.p["root"]
+        )
+        if root:
+            self.set_root(root, "Manual")
+
+    def advanced(self):
+        app = self.app
+        if confirm(
+            self,
+            "Advanced detection • Beta",
+            "Launch through Steam with -nolauncher, read the new game process location and terminate that new process? Steam may ask for confirmation.",
+        ):
+            self.task(
+                lambda: games.advanced(app),
+                lambda root: self.set_root(root, "Advanced Steam", app),
+                "Waiting for Steam • up to 90 seconds…",
+            )
+
+    def set_key(self):
+        key = self.key.text().strip()
+        if self.v.p["root"]:
+            self.action(
+                lambda: self.v.change(lambda p: None, key=key),
+                "Console key saved. Previous INI saved in the local profile folder.",
+            )
+        else:
+            self.note("Choose a game directory first.")
+
+    def component(self, app, kind, manual=False, then=None):
+        v = self.vaults[app]
+        old = v.p[kind]
+        directory = v.p["root"]
+        if not directory:
+            self.note("Set the game directory first.")
+            self.tab(2)
+            return
+        job_id = (app, kind, directory)
+        if job_id in self.installing:
+            return
+        sdk = kind == "sdk"
+        title = "Willow2" if sdk else "DXVK"
+
+        def work():
+            release = pkg.latest(pkg.SDK if sdk else pkg.DX)
+            tag = release["tag_name"]
+            if old and not pkg.newer(tag, old):
+                return None
+            files = (
+                pkg.loader(pkg.asset(release, r"willow2-sdk\.zip"))
+                if sdk
+                else pkg.patch(pkg.asset(release, r"dxvk-[\d.]+\.tar\.gz"))
+            )
+            return tag, files
+
+        def done(result):
+            if v.p[kind] != old or directory != v.p["root"]:
+                return
+            if result:
+                tag, files = result
+                on = (then is None) if not old else v.p["enabled" if sdk else "dx_on"]
+                v.install(kind, tag, files, on)
+                self.note(f"{title} {tag} installed for {app}")
+                if self.app == app:
+                    self.refresh()
+            elif manual:
+                self.note(title + " is up to date.")
+            if then and self.app == app:
+                then()
+
+        self.installing.add(job_id)
+        self.task(
+            work,
+            done,
+            ("Checking " if old else "Installing ") + title + "…" if manual else "",
+            not manual,
+            job_id,
+        )
+
+    def check_components(self, app, manual=False):
+        v = self.vaults[app]
+        if v.p["sdk"] or (
+            v.p["root"] and Path(v.p["root"], games.BIN, GAMES[app][1]).is_file()
+        ):
+            self.component(app, "sdk", manual)
+        elif manual:
+            self.toggle_loader()
+        if v.p["dx_on"]:
+            self.component(app, "dx")
+
+    def toggle_loader(self):
+        p = self.v.p
+        if not p["sdk"]:
+            self.component(self.app, "sdk", True)
+        else:
+            self.action(
+                lambda: self.v.configure(enabled=not p["enabled"]),
+                "Loader state saved.",
+            )
+
+    def toggle_dx(self):
+        p = self.v.p
+        if not p["dx_on"]:
+            if not confirm(
+                self,
+                "Enable DXVK?",
+                "Set -nolauncher in Steam → Properties → Launch Options to help prevent launcher crashes. DXVK requires compatible Vulkan drivers. Continue?",
+            ):
+                return
+            if not p["dx"]:
+                self.component(self.app, "dx", True)
+                return
+        self.action(
+            lambda: self.v.configure(dx_on=not p["dx_on"]), "DXVK preference saved."
+        )
+
+    def once(self):
+        menu = QMenu(self)
+        menu.addAction("Play modded once", lambda: self.launch(True))
+        menu.addAction("Play unmodded once", lambda: self.launch(False))
+        menu.exec(self.once_button.mapToGlobal(self.once_button.rect().bottomLeft()))
+
+    def launch(self, modded):
+        app = self.app
+        v = self.v
+        if not v.p["root"]:
+            self.tab(2)
+            self.note("Select a game directory before launching.")
+            return
+        if modded and not v.p["sdk"]:
+            if confirm(
+                self,
+                "Install Willow2?",
+                "Download and install the latest Willow2 release, then start the game?",
+            ):
+                self.component(app, "sdk", True, lambda: self.launch(True))
+            return
+
+        def run():
+            games.game_root(app, v.p["root"])
+            v.override(modded)
+            try:
+                games.start(app)
+            except Exception:
+                v.override(None)
+                raise
+            self.sessions[app] = (time.monotonic(), False)
+
+        self.action(
+            run, "Waiting for the game. Keep MBEMM open to restore files after exit."
+        )
+
+    def backup(self):
+        name = f"MBEMM-{self.app}-{datetime.now():%Y-%m-%d_%H%M}.zip"
+        dest = QFileDialog.getSaveFileName(
+            self, "Mod Backup", str(self.backups / name), "ZIP backup (*.zip)"
+        )[0]
+        if dest:
+            self.action(lambda: self.v.backup(Path(dest)), "Backup saved • " + dest)
+
+    def restore(self):
+        file = QFileDialog.getOpenFileName(
+            self, "Restore Backup", str(self.backups), "ZIP backup (*.zip)"
+        )[0]
+        if not file:
+            return
+
+        def restore_profile():
+            with zipfile.ZipFile(file) as z:
+                if z.getinfo("profile.json").file_size > 16 * 1024**2:
+                    raise ValueError("Invalid backup.")
+                saved = json.loads(z.read("profile.json"))
+            if saved["app"] != self.app:
+                raise ValueError("Select the matching game profile first.")
+            destination = saved["root"] or self.v.p["root"]
+            try:
+                games.game_root(self.app, destination)
+            except ValueError:
+                destination = QFileDialog.getExistingDirectory(
+                    self, "Locate this game", self.v.p["root"]
+                )
+            if destination and confirm(
+                self,
+                "Replace this profile?",
+                f"Restore mods and preferences to {destination}? This replaces the current profile. Only restore trusted backups.",
+            ):
+                self.v.restore(Path(file), destination)
+                self.note("Backup restored.")
+
+        self.action(restore_profile)
+
+    def export(self, active):
+        dest = QFileDialog.getSaveFileName(
+            self,
+            "Export Mod List",
+            str(self.backups / f"{self.app}-mods.txt"),
+            "Text (*.txt)",
+        )[0]
+        if dest:
+            rows = [GAMES[self.app][0], "Name\tVersion\tState\tRepository\tDownload"]
+            for m in sorted(
+                self.v.p["mods"].values(), key=lambda m: m["name"].casefold()
+            ):
+                if not active or m["active"]:
+                    rows.append(
+                        "\t".join(
+                            [
+                                m["name"],
+                                m["version"],
+                                "Active" if m["active"] else "Available",
+                                m["repo"] or "Local",
+                                m["url"],
+                            ]
+                        )
+                    )
+            self.action(
+                lambda: games.write(
+                    Path(dest), ("\n".join(rows) + "\n").encode("utf-8-sig")
+                ),
+                "Mod list saved.",
+            )
+
+    def reset(self):
+        if confirm(
+            self,
+            "Reset current profile?",
+            "Permanently delete all downloaded mods, managed loader files, DXVK and preferences for this profile? Existing backup archives and game saves are kept.",
+        ):
+            self.action(
+                self.v.reset,
+                "Profile reset. Choose the game directory to set up again.",
+            )
+
+    def logs(self, manager=False):
+        def show():
+            if manager:
+                file = self.base / "manager.log"
+            else:
+                root = games.game_root(self.app, self.v.p["root"])
+                file = games.checked(root, games.LOG)
+            d = QDialog(self)
+            d.setWindowTitle(
+                "MBEMM • manager.log" if manager else "Willow2 • unrealsdk.log"
+            )
+            d.resize(820, 520)
+            col = QVBoxLayout(d)
+            text = QPlainTextEdit()
+            text.setReadOnly(True)
+            text.setPlainText(
+                file.read_text(encoding="utf-8-sig", errors="replace")
+                if file.exists()
+                else (
+                    "No manager log yet."
+                    if manager
+                    else "No log yet. Launch with the loader enabled first."
+                )
+            )
+            text.verticalScrollBar().setValue(text.verticalScrollBar().maximum())
+            col.addWidget(text)
+            row, buttons = box()
+
+            def clear():
+                if file.exists() and confirm(
+                    d, "Clear Logs", f"Clear the contents of {file.name}?"
+                ):
+                    try:
+                        if manager:
+                            clear_manager_log(file)
+                        else:
+                            games.idle(self.app)
+                            games.write(file, b"")
+                        text.clear()
+                    except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+                        self.error(ex)
+
+            buttons.addWidget(button("Clear Logs", clear, "danger"))
+            buttons.addStretch()
+            buttons.addWidget(
+                button(
+                    "Copy Logs",
+                    lambda: QApplication.clipboard().setText(text.toPlainText()),
+                )
+            )
+            buttons.addWidget(button("Close", d.accept))
+            col.addWidget(row)
+            d.exec()
+
+        try:
+            show()
+        except (OSError, ValueError) as ex:
+            self.error(ex)
+
+    def closeEvent(self, event):
+        if self.sessions or self.browser.pending or any(j[2] for j in self.jobs):
+            self.note("Wait for launches and downloads to finish before closing.")
+            event.ignore()
+            return
+        self.save_window()
+        self.stopping = True
+        self.tick.stop()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.browser.view.setPage(None)
+        self.browser.page.deleteLater()
+        super().closeEvent(event)
+
+
+def clear_manager_log(file):
+    # A live FileHandler keeps the file open on Windows. Truncate in place
+    # while holding its writer lock, then continue logging to the same stream.
+    for handler in logging.getLogger().handlers:
+        if (
+            isinstance(handler, logging.FileHandler)
+            and Path(handler.baseFilename) == file.resolve()
+        ):
+            handler.acquire()
+            try:
+                handler.flush()
+                handler.stream.seek(0)
+                handler.stream.truncate(0)
+            finally:
+                handler.release()
+            return
+    with file.open("r+b") as stream:
+        stream.truncate(0)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("MBEMM")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    if not Path(__file__).with_name("portable.py").is_file():
+        QMessageBox.information(
+            None,
+            "MBEMM portable upgrade",
+            "This update changes the launcher. Extract the complete portable ZIP into a writable folder, then run Run MBEMM.bat to move your existing profiles.",
+        )
+        return
+    from portable import legacy_folder, prepare
+
+    try:
+        prepare(DATA, legacy_folder())
+    except (OSError, RuntimeError) as exc:
+        QMessageBox.critical(
+            None,
+            "Cannot open portable data",
+            f"{exc}\nUse a writable folder and close the old manager.",
+        )
+        sys.exit(1)
+    lock = QLockFile(str(DATA / "manager.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        QMessageBox.information(None, "MBEMM", "Another instance is running.")
+        return
+    logging.basicConfig(
+        filename=DATA / "manager.log",
+        encoding="utf-8",
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    def report(t, e, tb):
+        logger.exception("Unhandled error", exc_info=(t, e, tb))
+        QMessageBox.warning(None, "MBEMM", str(e))
+
+    logger.info("Starting MBEMM v%s", pkg.VERSION)
+    sys.excepthook = report
+    window = Window()
+    window.show()
+    app.exec()
+    lock.unlock()
+
+
+if __name__ == "__main__":
+    main()
