@@ -37,7 +37,6 @@ Back up saves before changing mod sets. Keep characters that depend on modded it
 
 ## Controls
 
-- The three header icons switch profiles. Hover for a second to see a title. The last selected profile reopens on Mods.
 - Use Up/Down to navigate, Shift for a range, Ctrl for independent selections, Ctrl+Shift to extend a range and Ctrl+A for the full list. Tab changes lists. Right enables and Left disables. Double-click, drag between lists or use the centre arrows. Lists are alphabetical. MBEMM does not change SDK load order.
 - Drop folders, ZIPs or .sdkmod files on Mods. Imported packages start disabled. ZIPs must contain one identifiable Python package with `__init__.py`. An .sdkmod stays packed with its matching module name. Import multi-mod bundles one inner package at a time. Text/BLCMM mods are outside this manager's scope.
 - Right-click a row for **Properties** or **Delete**. Enabling mods is immediate. Deletion asks for confirmation. Edit the name, repository, version, URL or description. The source filename and checksum are read-only. A fresh download replaces the local package and disables it. Back up custom edits first.
@@ -69,14 +68,6 @@ Refresh recognises Python package folders, .sdkmod archives and single-mod ZIPs.
 **Settings** contains profile backup, restore, export and reset. Backup ZIPs include profile settings, active flags, package contents, loader, DXVK, console key when available and the configured path. Backups exclude save games, logs and unowned files. Restore replaces the selected profile. Check the target directory first. Reset deletes managed data for that profile and retains backup archives, saves and unrelated files.
 
 Each AppID has profile.json, an objects cache and an Available Mods folder. Keep them together. Changes use an undo journal. If recovery encounters a changed file, stop and review the conflict before continuing. The Settings button opens the data folder containing manager.log. The embedded browser never writes mods to Downloads.
-
-## Updates and development
-
-The launcher checks the latest stable [MBEMM GitHub Release](https://github.com/Maidehnless/Maidehnless-Borderlands-External-Mod-Manager/releases) and accepts an asset named **MBEMM.zip** with a matching GitHub SHA-256 digest. It stages compatible application files in the local Data/versions directory. Branch commits alone do not trigger client updates. Dependency or bootstrap changes require a new full installation. Use `python main.py` in the prepared environment to run the extracted version directly.
-
-Installed SDKs and enabled DXVK patches check for stable releases at startup. Games must be closed for updates to apply. Mod updates are offered for review. Recheck individual sources from Mods. If a GitHub check fails, the cached installation remains usable.
-
-To publish from source, put the contents of this directory at the repository root, including .github. Update VERSION in packages.py, commit and push a matching tag such as `v0.2.2`. The included workflow runs Windows tests and attaches MBEMM.zip to a GitHub Release for version tags. Run `python -m unittest -v` locally for offline tests or `python release.py` to package manually.
 
 ## Preview verification
 
