@@ -1,0 +1,112 @@
+name: Publish MBEMM to Nexus Mods
+
+# Put this file at .github/workflows/nexus-publish.yml before creating the release tag.
+# "Run workflow" checks the latest release only. It never publishes to Nexus.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mbemm-nexus-publish
+  cancel-in-progress: false
+
+jobs:
+  nexus:
+    name: ${{ matrix.game }}
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - game: Borderlands 2
+            key: NEXUS_BL2_FILE_ID
+          - game: Borderlands The Pre-Sequel
+            key: NEXUS_TPS_FILE_ID
+          - game: Tiny Tina's Assault on Dragon Keep
+            key: NEXUS_TINA_FILE_ID
+
+    steps:
+      - name: Check the three repository variables and the secret
+        env:
+          BL2: ${{ vars.NEXUS_BL2_FILE_ID }}
+          TPS: ${{ vars.NEXUS_TPS_FILE_ID }}
+          TINA: ${{ vars.NEXUS_TINA_FILE_ID }}
+          HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          ids = [os.environ[k] for k in ('BL2', 'TPS', 'TINA')]
+          if any(not x or any(c.isspace() for c in x) for x in ids) or len(set(ids)) != 3:
+              raise SystemExit("Set three different Nexus File IDs from Files > Advanced. Check for spaces.")
+          if os.environ['HAS_KEY'] != 'true':
+              raise SystemExit("Missing repository secret NEXUSMODS_API_KEY.")
+          PY
+
+      - name: Verify the latest stable Windows release
+        id: package
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, urllib.request, zipfile
+          repo = os.environ['GITHUB_REPOSITORY']
+          api = f'https://api.github.com/repos/{repo}/releases/latest'
+          with urllib.request.urlopen(api, timeout=45) as response:
+              release = json.load(response)
+          tag = release['tag_name']
+          if release['draft'] or release['prerelease'] or not re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+', tag):
+              raise SystemExit('Expected a stable release tagged like v0.2.9.')
+          if os.environ['GITHUB_EVENT_NAME'] == 'release' and tag != os.environ['RELEASE_TAG']:
+              raise SystemExit('This release is not the latest. Skipping to avoid publishing an old build.')
+          name = 'MBEMM-Windows-x64.zip'
+          matches = [a for a in release['assets'] if a['name'] == name and a['state'] == 'uploaded']
+          if len(matches) != 1:
+              raise SystemExit(f'Attach {name} before publishing the release.')
+          asset = matches[0]
+          url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
+          if asset['browser_download_url'] != url:
+              raise SystemExit('Unexpected release download URL.')
+          with urllib.request.urlopen(url, timeout=120) as src, open(name, 'wb') as dest:
+              shutil.copyfileobj(src, dest)
+          with open(name, 'rb') as f:
+              digest = 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest()
+          if digest != asset.get('digest') or os.path.getsize(name) != asset['size']:
+              raise SystemExit('Release checksum or size mismatch.')
+          with zipfile.ZipFile(name) as archive:
+              files = archive.namelist()
+              if 'MBEMM/MBEMM.exe' not in files or not any(s.startswith('MBEMM/_internal/') for s in files):
+                  raise SystemExit('Expected the portable Windows build.')
+              if any(s.lower().replace(chr(92), '/').startswith('mbemm/data/') for s in files):
+                  raise SystemExit('Refusing to publish a build containing user Data.')
+          print(f'Checked {tag} {name} {digest}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('version=' + tag.removeprefix('v'), file=output)
+          PY
+
+      - name: Preview only (no Nexus requests)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET: ${{ vars[matrix.key] }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: echo "Would upload MBEMM-Windows-x64.zip version $VERSION to Nexus File ID $TARGET"
+
+      - name: Publish a new main file version and update the page version
+        if: github.event_name == 'release'
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars[matrix.key] }}
+          filename: MBEMM-Windows-x64.zip
+          version: ${{ steps.package.outputs.version }}
+          display_name: MBEMM - Windows x64
+          category: main
+          update_mod_version: 'true'
+          archive_existing_version: 'false'
+          allow_mod_manager_download: 'false'
