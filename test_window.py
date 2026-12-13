@@ -183,6 +183,53 @@ class PlacementTests(unittest.TestCase):
             run.assert_called_once()
             imported.assert_not_called()
 
+    def test_steam_move_detect_and_cancel(self):
+        w = self.mod_window()
+        original = Path(w.v.p["root"])
+        destination = self.data / "SteamLibrary" / "New location"
+        destination.parent.mkdir()
+        original.rename(destination)
+        # Startup must not try to update an SDK on a disconnected drive.
+        with (
+            patch.object(w, "check_components") as components,
+            patch.object(w, "error") as error,
+        ):
+            w.begin()
+            components.assert_not_called()
+            self.assertEqual(w.stack.currentIndex(), 2)
+            self.assertIn("Unavailable", w.directory.text())
+            w.tab(0)
+            w.toggle_loader()
+            self.assertEqual(w.stack.currentIndex(), 2)
+            error.assert_not_called()
+        with (
+            patch.object(games, "detect", return_value=destination),
+            patch("main.confirm", side_effect=[False, True]),
+        ):
+            self.assertFalse(w.detect())
+            self.assertEqual(w.v.p["root"], str(original))
+            self.assertTrue(w.detect())
+        self.assertEqual(w.v.p["root"], str(destination))
+        self.assertEqual(w.directory.text(), str(destination))
+        self.assertEqual(w.v.p["detection"], "Steam")
+        self.assertTrue(w.v.p["enabled"])
+        self.assertTrue((destination / "sdk_mods/Delta.sdkmod").is_file())
+
+    def test_browse_with_blank_saved_root(self):
+        w = self.mod_window()
+        root = Path(w.v.p["root"])
+        w.v.p["root"] = ""
+        w.refresh()
+        with (
+            patch("main.QFileDialog.getExistingDirectory", return_value=str(root)),
+            patch("main.confirm", return_value=True),
+        ):
+            w.browse()
+        self.assertEqual(w.v.p["root"], str(root))
+        self.assertEqual(w.v.p["detection"], "Manual")
+        self.assertTrue(w.v.p["mods"]["delta"]["active"])
+        self.assertEqual(w.panels[False].count(), 3)
+
     def test_settings_switches_loader_by_profile(self):
         w = self.mod_window()
         installed = w.app

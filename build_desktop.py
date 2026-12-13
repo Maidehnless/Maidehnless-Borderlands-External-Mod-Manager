@@ -29,6 +29,8 @@ def build(stage):
             "--noconfirm",
             "--clean",
             "--onedir",
+            # Collect the Python runtime modules as individual .pyc files.
+            "--debug=noarchive",
             "--windowed",
             "--noupx",
             "--name",
@@ -91,6 +93,18 @@ def package(bundle, target):
             if rel.parts[0].casefold() == "data":
                 raise ValueError("Refusing to include profiles in a public build.")
             if f.is_file():
+                if f.suffix.lower() in {
+                    ".zip",
+                    ".rar",
+                    ".7z",
+                    ".tar",
+                    ".gz",
+                    ".bz2",
+                    ".xz",
+                }:
+                    raise ValueError(
+                        f"Unexpected nested archive in the portable build: {rel}"
+                    )
                 z.write(f, "MBEMM/" + rel.as_posix())
     with zipfile.ZipFile(target) as z:
         if z.testzip() is not None:

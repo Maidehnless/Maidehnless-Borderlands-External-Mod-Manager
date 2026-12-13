@@ -72,6 +72,16 @@ def game_root(app, directory):
     return root
 
 
+def saved_root(app, directory):
+    """Probe a saved location without treating a disconnected drive as a valid root."""
+    if not directory:
+        return None
+    try:
+        return game_root(app, directory)
+    except (ValueError, OSError):
+        return None
+
+
 def steam_dirs():
     dirs = [Path(os.getenv("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Steam"]
     if os.name == "nt":

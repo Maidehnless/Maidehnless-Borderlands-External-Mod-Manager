@@ -24,7 +24,7 @@ from packaging.version import InvalidVersion, Version
 
 from games import BIN, checked
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 ARCHIVES = (".zip", ".sdkmod", ".rar")
 TEMP = None
 SELF = "Maidehnless/Maidehnless-Borderlands-External-Mod-Manager"

@@ -220,6 +220,158 @@ class ManagerTests(unittest.TestCase):
         self.v.configure(root=str(self.root))
         self.v.install("sdk", "v3", SDK)
 
+    def test_reconnect_after_steam_move(self):
+        self.v.add([sample("Demo"), sample("Packed", True), sample("Inactive")])
+        self.v.activate(["demo", "packed"], True)
+        self.v.install(
+            "dx", "v2", {games.BIN + "dxgi.dll": b"x", games.BIN + "d3d9.dll": b"d"}
+        )
+        games.write(self.root / "sdk_mods/Demo/options.json", b"new in-game options")
+        games.write(self.root / "sdk_mods/settings/Demo.json", b"current")
+        games.write(self.v.available / "Inactive/local.txt", b"updated")
+        moved = self.base / "new drive/Steam/Borderlands 2"
+        moved.parent.mkdir(parents=True)
+        self.root.rename(moved)
+        (moved / games.BIN / "dxgi.dll").unlink()
+        (moved / "sdk_mods/Demo/__init__.py").write_bytes(b"edited")
+        games.write(moved / "sdk_mods/Other/__init__.py", b"unrelated")
+        self.v.configure(root=str(moved), detection="Steam")
+        v = Vault(self.app, self.base)
+        self.assertEqual(v.p["root"], str(moved))
+        self.assertEqual(v.p["detection"], "Steam")
+        self.assertTrue(v.p["enabled"] and v.p["dx_on"])
+        self.assertEqual((moved / games.BIN / "dxgi.dll").read_bytes(), b"x")
+        self.assertTrue((moved / "sdk_mods/Packed.sdkmod").exists())
+        self.assertEqual(
+            v.get(v.p["mods"]["inactive"]["files"]["sdk_mods/Inactive/local.txt"]),
+            b"updated",
+        )
+        v.configure(enabled=False)
+        self.assertEqual(
+            (moved / "sdk_mods/Other/__init__.py").read_bytes(), b"unrelated"
+        )
+        v.configure(enabled=True)
+        self.assertEqual(
+            (moved / "sdk_mods/Demo/options.json").read_bytes(), b"new in-game options"
+        )
+        self.assertEqual((moved / "sdk_mods/Demo/__init__.py").read_bytes(), b"edited")
+        self.assertEqual(
+            (moved / "sdk_mods/settings/Demo.json").read_bytes(), b"current"
+        )
+        self.assertFalse(self.root.exists())
+
+    def test_reconnect_blank_root_with_live_profile(self):
+        self.v.add([sample()])
+        self.v.activate(["demo"], True)
+        self.v.p["root"] = ""
+        vault.save(self.v.file, self.v.p)
+        v = Vault(self.app, self.base)
+        destination = self.base / "new place"
+        games.write(destination / games.BIN / games.GAMES[self.app][1], b"exe")
+        v.configure(root=str(destination))
+        self.assertTrue((destination / "sdk_mods/Demo/__init__.py").is_file())
+        self.assertTrue((destination / games.BIN / "ddraw.dll").is_file())
+        self.assertFalse((v.available / "sdk_mods").exists())
+        self.assertFalse((v.available / "Binaries").exists())
+        self.assertTrue(Vault(self.app, self.base).p["mods"]["demo"]["active"])
+
+    def test_reconnect_stale_root_to_clean_install(self):
+        self.v.add([sample("Packed", True)])
+        self.v.activate(["packed"], True)
+        self.exe.unlink()
+        stale = self.root / "sdk_mods/Packed.sdkmod"
+        stale.write_bytes(b"do not manage this path anymore")
+        dest = self.base / "new drive"
+        games.write(dest / games.BIN / "BorderlandsPreSequel.exe", b"wrong game")
+        before = self.v.file.read_bytes()
+        with self.assertRaises(ValueError):
+            self.v.configure(root=str(dest))
+        self.assertEqual(self.v.file.read_bytes(), before)
+        games.write(dest / games.BIN / "Borderlands2.exe", b"correct game")
+        settings = dest / "sdk_mods/settings/foreign.json"
+        games.write(settings, b"unrelated settings")
+        self.v.configure(root=str(dest))
+        self.assertEqual(stale.read_bytes(), b"do not manage this path anymore")
+        self.assertEqual(
+            (dest / "sdk_mods/Packed.sdkmod").read_bytes(),
+            sample("Packed", True)[1]["sdk_mods/Packed.sdkmod"],
+        )
+        self.v.configure(enabled=False)
+        self.assertEqual(settings.read_bytes(), b"unrelated settings")
+
+    def test_reconnect_rollback_if_disk_fails(self):
+        self.exe.unlink()
+        dest = self.base / "elsewhere"
+        games.write(dest / games.BIN / "Borderlands2.exe", b"exe")
+        original = self.v.p.copy()
+        apply = self.v.apply_file
+
+        def fail(root, key, value):
+            if key.endswith("ddraw.dll") and value is not None:
+                raise OSError("drive full")
+            apply(root, key, value)
+
+        with (
+            patch.object(self.v, "apply_file", fail),
+            self.assertRaisesRegex(OSError, "drive full"),
+        ):
+            self.v.configure(root=str(dest))
+        self.assertEqual(self.v.p, original)
+        self.assertEqual(Vault(self.app, self.base).p, original)
+        self.assertFalse(self.v.journal.exists())
+        self.assertFalse((dest / games.BIN / "Plugins/unrealsdk.dll").exists())
+        self.v.configure(root=str(dest))
+        self.assertTrue((dest / games.BIN / "ddraw.dll").exists())
+
+    def test_reconnect_loader_off_and_patch_enabled(self):
+        self.v.add([sample()])
+        self.v.activate(["demo"], True)
+        self.v.configure(enabled=False)
+        self.v.install(
+            "dx", "v2", {games.BIN + "dxgi.dll": b"x", games.BIN + "d3d9.dll": b"d"}
+        )
+        moved = self.base / "new"
+        self.root.rename(moved)
+        self.v.configure(root=str(moved))
+        self.assertFalse(self.v.p["enabled"])
+        self.assertFalse((moved / "sdk_mods").exists())
+        self.assertEqual((moved / games.BIN / "dxgi.dll").read_bytes(), b"x")
+        self.v.configure(enabled=True)
+        self.assertTrue((moved / "sdk_mods/Demo/__init__.py").exists())
+
+    def test_reconnect_keeps_unrecognised_mod_conflict(self):
+        self.v.add([sample("Packed", True)])
+        self.v.activate(["packed"], True)
+        self.exe.unlink()
+        dest = self.base / "clean"
+        games.write(dest / games.BIN / "Borderlands2.exe", b"game")
+        unowned = dest / "sdk_mods/Packed.sdkmod"
+        games.write(unowned, b"other package")
+        with self.assertRaises(FileExistsError):
+            self.v.configure(root=str(dest))
+        self.assertEqual(unowned.read_bytes(), b"other package")
+        self.assertEqual(self.v.p["root"], str(self.root))
+        self.assertFalse((dest / games.BIN / "ddraw.dll").exists())
+
+    def test_move_between_two_live_installations(self):
+        self.v.add([sample()])
+        self.v.activate(["demo"], True)
+        settings = self.root / "sdk_mods/settings/Demo.json"
+        games.write(settings, b"edits")
+        dest = self.base / "second installation"
+        games.write(dest / games.BIN / "Borderlands2.exe", b"exe")
+        self.v.configure(root=str(dest))
+        self.assertTrue(self.exe.is_file())
+        self.assertFalse(settings.exists())
+        self.assertEqual((dest / "sdk_mods/settings/Demo.json").read_bytes(), b"edits")
+
+    def test_distribution_refuses_nested_zip(self):
+        folder = self.base / "bundle"
+        inner = folder / "_internal/base_library.zip"
+        games.write(inner, archive({"code.pyc": b"stub"}))
+        with self.assertRaisesRegex(ValueError, "nested archive"):
+            build_desktop.package(folder, self.base / "out.zip")
+
     def test_refresh_finds_both_and_ignores_core(self):
         mod = self.root / "sdk_mods/Enabled"
         games.write(mod / "__init__.py", b"active")

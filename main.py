@@ -438,6 +438,8 @@ class Window(QMainWindow):
         for app, v in self.vaults.items():
             try:
                 v.recover()
+                if self.location_missing(v):
+                    continue
                 if (
                     not v.p.get("mirrored")
                     and v.p["mods"]
@@ -469,12 +471,14 @@ class Window(QMainWindow):
                 self.close()
                 return
             self.select(list(GAMES)[chosen - 1], first=True)
+        elif self.location_missing(self.v):
+            self.locate_game()
         else:
             self.refresh()
         if getattr(sys, "frozen", False):
             self.task(lambda: pkg.latest(pkg.SELF), self.manager_release, quiet=True)
         for k, v in self.vaults.items():
-            if v.p["root"]:
+            if games.saved_root(k, v.p["root"]) is not None:
                 self.check_components(k)
                 self.check_mods(k, True)
 
@@ -495,6 +499,9 @@ class Window(QMainWindow):
         save(self.pref, self.prefs)
         self.search.clear()
         self.note("")
+        if self.location_missing(self.v):
+            self.locate_game()
+            return
         setup = not self.v.p["root"]
         self.tab((0 if first else 3) if setup else self.stack.currentIndex())
         if setup and not self.detect(False):
@@ -554,10 +561,13 @@ class Window(QMainWindow):
         ):
             control.setVisible(installed)
         self.install_sdk.setVisible(not installed)
+        missing = self.location_missing(self.v)
         status = "Not installed"
         if installed:
             state = "Enabled" if sdk else "Disabled"
-            if sdk and not all(
+            if missing:
+                state = "Game folder unavailable"
+            elif sdk and not all(
                 Path(p["root"], f).is_file()
                 for f in (
                     games.BIN + "ddraw.dll",
@@ -568,7 +578,8 @@ class Window(QMainWindow):
                 state = "Files missing"
             status = f"Willow2  {version}   •   {state}"
         self.sdk_desc.setText(status)
-        self.directory.setText(p["root"] or "No installation selected")
+        location = p["root"] or "No installation selected"
+        self.directory.setText("Unavailable • " + location if missing else location)
         self.scan_button.setToolTip(f"Scan sdk_mods and {self.v.available}")
         self.dx.setText("Disable" if dx else "Enable")
         self.dx_desc.setText(
@@ -1070,45 +1081,69 @@ class Window(QMainWindow):
             self.note("Checking linked mods…")
         self.task(work, done, quiet=quiet)
 
+    @staticmethod
+    def location_missing(v):
+        configured = (
+            v.p["root"] or v.p["sdk"] or v.p["dx"] or v.p["temporary"] is not None
+        )
+        return bool(configured) and games.saved_root(v.app, v.p["root"]) is None
+
+    def locate_game(self):
+        self.tab(2)
+        self.note(
+            "Game folder unavailable. Use Detect or Browse to reconnect this profile."
+        )
+
     def set_root(self, root, method, app=None):
         app = app or self.app
         v = self.vaults[app]
-        auto_install = not v.p.get("loader_removed") or Path(v.p["root"]) != Path(root)
-        if (
-            v.p["root"]
-            and Path(v.p["root"]) != Path(root)
-            and not confirm(
+        try:
+            root = games.game_root(app, root)
+        except (ValueError, OSError) as ex:
+            self.error(ex)
+            return False
+        if app in self.sessions:
+            self.note("Wait for the game session to finish before changing folders.")
+            return False
+        old = v.p["root"]
+        changed = not old or Path(old) != root
+        if changed and self.location_missing(v):
+            if not confirm(
                 self,
-                "Move installation?",
-                f"Move managed files from {v.p['root']} to {root}?",
+                "Reconnect game folder?",
+                f"Use {root} for this profile? MBEMM will keep your mod selections and restore missing managed files from the local cache. The old location will be left alone.",
+            ):
+                return False
+        elif (
+            changed
+            and old
+            and not confirm(
+                self, "Move installation?", f"Move managed files from {old} to {root}?"
             )
         ):
-            return
-        if (
-            self.action(
-                lambda: v.configure(
-                    root=str(games.game_root(app, root)), detection=method
-                ),
-                "Game directory saved • " + str(root),
-                app,
-            )
-            and auto_install
-            and not v.p["sdk"]
+            return False
+        if not self.action(
+            lambda: v.configure(root=str(root), detection=method),
+            "Game directory saved • " + str(root),
+            app,
         ):
+            return False
+        if not v.p["sdk"] and (not v.p.get("loader_removed") or changed):
             self.component(app, "sdk", True)
+        return True
 
     def detect(self, warn=True):
         root = games.detect(self.app)
         if root:
-            self.set_root(root, "Steam")
-            return bool(self.v.p["root"])
+            return self.set_root(root, "Steam")
         if warn:
             self.note("Steam installation not found. Try Browse or Advanced detection.")
         return False
 
     def browse(self):
+        previous = games.saved_root(self.app, self.v.p["root"])
         root = QFileDialog.getExistingDirectory(
-            self, "Choose the game root", self.v.p["root"]
+            self, "Choose the game root", str(previous) if previous else ""
         )
         if root:
             self.set_root(root, "Manual")
@@ -1149,9 +1184,9 @@ class Window(QMainWindow):
         v = self.vaults[app]
         old = v.p[kind]
         directory = v.p["root"]
-        if not directory:
-            self.note("Set the game directory first.")
-            self.tab(2)
+        if games.saved_root(app, directory) is None:
+            if app == self.app:
+                self.locate_game()
             return
         job_id = (app, kind, directory, force)
         if job_id in self.installing:
@@ -1214,6 +1249,9 @@ class Window(QMainWindow):
             self.component(app, "dx")
 
     def toggle_loader(self):
+        if self.location_missing(self.v):
+            self.locate_game()
+            return
         p = self.v.p
         if not p["sdk"]:
             self.component(self.app, "sdk", True)
@@ -1224,6 +1262,9 @@ class Window(QMainWindow):
             )
 
     def toggle_dx(self):
+        if self.location_missing(self.v):
+            self.locate_game()
+            return
         p = self.v.p
         if not p["dx_on"]:
             if not confirm(
@@ -1248,9 +1289,8 @@ class Window(QMainWindow):
     def launch(self, modded):
         app = self.app
         v = self.v
-        if not v.p["root"]:
-            self.tab(2)
-            self.note("Select a game directory before launching.")
+        if games.saved_root(app, v.p["root"]) is None:
+            self.locate_game()
             return
         if modded and not v.p["sdk"]:
             if confirm(

@@ -251,8 +251,39 @@ class Vault:
                 if f.is_file() and "sdk_mods/" + rel not in comp:
                     comp["sdk_mods/" + rel] = self.put(f.read_bytes())
 
-    def capture(self):
-        p = deepcopy(self.p)
+    def relocation_source(self, root):
+        """Describe what can safely be read before changing a game's location."""
+        if root is None:
+            return self.p
+        # Validate the replacement before touching either installation.
+        destination = games.game_root(self.app, root)
+        if games.saved_root(self.app, self.p["root"]) is not None:
+            return self.p
+        if (
+            not self.p["root"]
+            and not deployment(self.p)
+            and self.p["temporary"] is None
+        ):
+            return self.p
+
+        # Never plan writes or removals against an unavailable location. An empty
+        # target path is reserved for Available Mods in the transaction journal.
+        source = deepcopy(self.p)
+        source["root"] = str(destination)
+        # When Steam carried the mod files across, read the latest in-game edits
+        # there. For a clean installation, start with only the local mirror and
+        # populate the game from cache using the normal collision checks.
+        for key, digest in deployment(source).items():
+            if key.startswith("sdk_mods/settings/"):
+                continue
+            file = games.checked(destination, key)
+            if file.is_file() and pkg.sha(file.read_bytes()) == digest:
+                return source
+        source.update(enabled=False, dx_on=False, temporary=None)
+        return source
+
+    def capture(self, source=None):
+        p = deepcopy(self.p if source is None else source)
         self.capture_available(p)
         files = deployment(p)
         if not files:
@@ -317,13 +348,19 @@ class Vault:
         self.p = undo["profile"]
         self.journal.unlink()
 
-    def change(self, edit, *, key=None, session=False, adopt=None, overwrite=()):
+    def change(
+        self, edit, *, key=None, session=False, adopt=None, overwrite=(), new_root=None
+    ):
         self.recover()
         games.idle(self.app)
-        if self.p["temporary"] is not None and not session:
+        source = self.relocation_source(new_root)
+        reconnecting = source is not self.p
+        if self.p["temporary"] is not None and not session and not reconnecting:
             raise RuntimeError("Wait for the current launch to end.")
-        old = self.capture()
+        old = self.capture(source)
         new = deepcopy(old)
+        if reconnecting:
+            new.update(enabled=self.p["enabled"], dx_on=self.p["dx_on"], temporary=None)
         edit(new)
         new.pop("default", None)
         new["mirrored"] = True
@@ -345,8 +382,8 @@ class Vault:
                 if not existing.is_file() or pkg.sha(existing.read_bytes()) != digest:
                     raise RuntimeError("File changed during refresh: " + str(existing))
                 before[path, k] = digest
-        # A module may be a folder or a single SDK archive. Only Refresh
-        # may adopt a package already placed in the destination by the user.
+        # A module may be a folder or a single SDK archive. Refresh and
+        # reconnection account for managed packages already at the destination.
         for m in new["mods"].values():
             if m["active"] and not modes(new)[0]:
                 continue
@@ -396,7 +433,10 @@ class Vault:
             if new["root"]:
                 new["console"] = key
         games.idle(self.app)
-        save(self.journal, {"ops": ops, "profile": old, "key": original})
+        # A failed reconnection must restore the original saved path and flags,
+        # while rolling back only files changed in the verified new directory.
+        rollback = self.p if reconnecting else old
+        save(self.journal, {"ops": ops, "profile": rollback, "key": original})
         try:
             for path, k, prev, wanted in ops:
                 target = games.checked(self.destination(path), k)
@@ -419,7 +459,9 @@ class Vault:
             replace.update(self.component_paths(self.p))
         if kwargs.get("dx_on") or "root" in kwargs:
             replace.update(self.p["patch"])
-        self.change(lambda p: p.update(kwargs), overwrite=replace)
+        self.change(
+            lambda p: p.update(kwargs), overwrite=replace, new_root=kwargs.get("root")
+        )
 
     @staticmethod
     def component_paths(p):
@@ -655,7 +697,7 @@ class Vault:
                     or self.put(z.read("objects/" + h)) != h
                 ):
                     raise ValueError("Backup checksum mismatch.")
-        self.change(lambda dest: dest.update(p), key=p["console"])
+        self.change(lambda dest: dest.update(p), key=p["console"], new_root=p["root"])
 
     def reset(self):
         def clear(p):

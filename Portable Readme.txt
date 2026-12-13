@@ -11,6 +11,10 @@ x86 runtime. Only install mods you trust. Back up your game saves first.
 Manage the loader under Settings > Mod Loader. The switch on Mods can
 temporarily disable it without removing the downloaded loader.
 
+If you move the game to another drive, close the game. In Game Config,
+use Detect or Browse to select the new folder containing Binaries. Confirm
+the change to reconnect the profile. Keep a copy of the old Data folder.
+
 Profiles, mods, backups and logs are stored under Data beside MBEMM.exe.
 Do not share your Data folder. To upgrade, close MBEMM and extract the
 new Windows ZIP into a clean folder. Move your previous Data folder beside
