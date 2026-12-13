@@ -1,6 +1,6 @@
 # Maidehnless' Borderlands External Mod Manager
 
-**MBEMM v0.2.2 · Portable Windows preview**
+**MBEMM v0.2.6 · Portable Windows preview**
 
 Manage separate Steam profiles for Borderlands 2 (49520), Borderlands: The Pre-Sequel (261640) and Tiny Tina's Assault on Dragon Keep: A Wonderlands One-shot Adventure (1712840).
 
