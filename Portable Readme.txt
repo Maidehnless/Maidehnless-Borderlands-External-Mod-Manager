@@ -16,10 +16,18 @@ use Detect or Browse to select the new folder containing Binaries. Confirm
 the change to reconnect the profile. Keep a copy of the old Data folder.
 
 Profiles, mods, backups and logs are stored under Data beside MBEMM.exe.
-Do not share your Data folder. To upgrade, close MBEMM and extract the
-new Windows ZIP into a clean folder. Move your previous Data folder beside
-the new MBEMM.exe before starting the new version. Keep a separate backup.
+Keep a separate backup. Do not share your Data folder.
 Use one copy of the manager per game installation.
+
+Updates
+Close your games and finish any downloads. Go to Settings > Mod Manager
+and click Update when a new version is available. MBEMM downloads the
+Windows ZIP from GitHub, verifies it, installs it and restarts automatically.
+You can cancel during the download. Your Data folder stays in place.
+
+For v0.2.6 or v0.2.7, upgrade manually once. Close the old app, extract the
+new Windows ZIP into a clean folder and copy your previous Data folder
+beside the new MBEMM.exe before starting it.
 
 Releases and source
 https://github.com/Maidehnless/Maidehnless-Borderlands-External-Mod-Manager

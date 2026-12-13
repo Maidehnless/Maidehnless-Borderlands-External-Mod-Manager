@@ -12,10 +12,11 @@ from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
+import desktop_update as desktop
 import games
 import packages as pkg
 from main import Window
-from test_manager import SDK, archive, sample
+from test_manager import SDK, archive, sample, update_asset
 from widgets import ModPicker
 
 
@@ -229,6 +230,65 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(w.v.p["detection"], "Manual")
         self.assertTrue(w.v.p["mods"]["delta"]["active"])
         self.assertEqual(w.panels[False].count(), 3)
+
+    def test_one_click_manager_update(self):
+        w = self.open_window()
+        w.tab(3)
+        w.update_button.show()
+        w.manager_release(update_asset(b"example"))
+        self.assertEqual(w.update_button.text(), "Update")
+        staged = self.data / "staged"
+
+        def fetch(data, update, progress, cancel):
+            progress(1, 2)
+            self.assertFalse(cancel.is_set())
+            return update.archive(data)
+
+        with (
+            patch.object(games, "running", return_value=[]),
+            patch.object(desktop, "download", side_effect=fetch) as get,
+            patch.object(desktop, "prepare_install", return_value=staged) as prepare,
+            patch.object(desktop, "handoff") as handoff,
+            patch.object(w, "error") as error,
+            patch.object(w, "close") as close,
+        ):
+            w.update_button.click()
+            for _ in range(100):
+                if not w.jobs:
+                    break
+                QTest.qWait(20)
+            error.assert_not_called()
+            get.assert_called_once()
+            prepare.assert_called_once()
+            handoff.assert_called_once_with(staged)
+            close.assert_called_once()
+
+    def test_manager_update_game_open_or_cancelled(self):
+        w = self.open_window()
+        w.tab(3)
+        w.update_button.show()
+        w.manager_release(update_asset(b"example"))
+        with (
+            patch.object(games, "running", return_value=[1]),
+            patch.object(desktop, "download") as get,
+        ):
+            w.update_button.click()
+            get.assert_not_called()
+            self.assertIn("Close the game", w.message.toolTip())
+        with (
+            patch.object(games, "running", return_value=[]),
+            patch.object(desktop, "download", return_value=self.data / "example.zip"),
+            patch.object(desktop, "prepare_install") as prepare,
+        ):
+            w.update_button.click()
+            w.jobs[-1][2].cancel()
+            for _ in range(100):
+                if not w.jobs:
+                    break
+                QTest.qWait(20)
+            prepare.assert_not_called()
+            self.assertEqual(w.update_button.text(), "Update")
+            self.assertTrue(w.update_button.isEnabled())
 
     def test_settings_switches_loader_by_profile(self):
         w = self.mod_window()

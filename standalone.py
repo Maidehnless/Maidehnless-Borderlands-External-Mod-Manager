@@ -2,12 +2,16 @@
 
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+import psutil
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+import desktop_update
+import packages as pkg
 from main import DATA, Window, main
 from widgets import ROOT
 
@@ -30,6 +34,7 @@ def smoke_test():
     with tempfile.TemporaryDirectory() as folder:
         window = Window(Path(folder), auto=False)
         window.tab(3)
+        window.setAttribute(Qt.WA_DontShowOnScreen)
         window.show()
         window.browser.page.internal = True
 
@@ -48,6 +53,24 @@ def smoke_test():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--smoke-test"]:
+    args = sys.argv[1:]
+    if args and args[0] == "--smoke-test":
+        if len(args) > 1 and args[1] != pkg.VERSION:
+            sys.exit(6)
         sys.exit(smoke_test())
+    if len(args) == 2 and args[0] == "--apply-update":
+        try:
+            desktop_update.finish_install(int(args[1]))
+        except Exception as exc:  # noqa: BLE001 - report errors before the normal UI starts
+            app = QApplication([])
+            QMessageBox.critical(
+                None,
+                "MBEMM update failed",
+                f"{exc}\nThe update did not complete. Your profiles remain in Data. Reopen MBEMM or extract the downloaded ZIP into a fresh folder.",
+            )
+            sys.exit(1)
+        sys.exit(0)
+    if len(args) == 4 and args[0] == "--updated":
+        with suppress(OSError, ValueError, psutil.Error):
+            desktop_update.cleanup_install(DATA, int(args[1]), args[2], args[3])
     main()

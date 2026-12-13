@@ -5,13 +5,16 @@ import errno
 import io
 import os
 import tempfile
+import threading
 import unittest
 import zipfile
+from concurrent.futures import CancelledError
 from pathlib import Path
 from unittest.mock import patch
 
 import bootstrap
 import build_desktop
+import desktop_update as desktop
 import games
 import packages as pkg
 import portable
@@ -64,6 +67,155 @@ SDK = {
     "sdk_mods/keybinds.sdkmod": b"core",
     "sdk_mods/settings/.gitignore": b"*",
 }
+
+
+class DesktopUpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / "Data"
+        self.data.mkdir()
+        self.files = {
+            "MBEMM/MBEMM.exe": b"new",
+            "MBEMM/_internal/runtime.dll": b"new runtime",
+            "MBEMM/Readme.txt": b"docs",
+            "MBEMM/Licenses/file": b"licence",
+        }
+        self.payload = archive(self.files)
+        self.asset = update_asset(self.payload)
+        self.update = desktop.from_release(self.asset)
+        self.path = self.update.archive(self.data)
+        self.cancel = threading.Event()
+        self.progress = []
+        games.write(self.data / "settings.json", b"user data")
+
+    def download(self, payload=None):
+        response = io.BytesIO(self.payload if payload is None else payload)
+        response.url = "https://release-assets.githubusercontent.com/resource"
+        with patch.object(desktop, "urlopen", return_value=response):
+            return desktop.download(
+                self.data,
+                self.update,
+                lambda n, total: self.progress.append(n),
+                self.cancel,
+            )
+
+    def test_official_release_only(self):
+        self.assertIsNone(desktop.from_release(dict(self.asset, tag_name=pkg.VERSION)))
+        self.assertIsNone(desktop.from_release(dict(self.asset, prerelease=True)))
+        for fields in (
+            {"digest": ""},
+            {"name": "MBEMM.zip"},
+            {"browser_download_url": "https://example.org/fake"},
+            {"size": 0},
+            {"size": desktop.MAX_DOWNLOAD + 1},
+        ):
+            with self.assertRaises(ValueError):
+                desktop.from_release(
+                    dict(self.asset, assets=[dict(self.asset["assets"][0], **fields)])
+                )
+
+    def test_download_verify_cache_and_extract(self):
+        self.assertEqual(self.download(), self.path)
+        self.assertEqual(self.progress[-1], len(self.payload))
+        with patch.object(desktop, "urlopen", side_effect=AssertionError):
+            self.assertEqual(
+                desktop.download(self.data, self.update, lambda *_: None, self.cancel),
+                self.path,
+            )
+        stage = desktop.stage(self.data, self.update)
+        self.assertEqual((stage / "MBEMM.exe").read_bytes(), b"new")
+        self.path.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            desktop.stage(self.data, self.update)
+        self.assertEqual((self.data / "settings.json").read_bytes(), b"user data")
+
+    def test_cancel_and_corruption(self):
+        for bad in (
+            self.payload[:-1],
+            self.payload + b"extra",
+            b"X" * len(self.payload),
+        ):
+            with self.assertRaises(ValueError):
+                self.download(bad)
+            self.assertFalse(self.path.exists())
+        self.cancel.set()
+        with self.assertRaises(CancelledError):
+            self.download()
+        self.assertFalse(list(self.path.parent.iterdir()))
+
+    def test_rejects_out_of_scope_files(self):
+        for name in (
+            "MBEMM/Data/settings.json",
+            "MBEMM/../test",
+            "MBEMM/_internal/../../file",
+            "MBEMM/mbemm.EXE",
+            "wrong.exe",
+            "MBEMM/_internal/runtime.DLL",
+        ):
+            with (
+                zipfile.ZipFile(
+                    io.BytesIO(archive({**self.files, name: b"invalid"}))
+                ) as z,
+                self.assertRaises(ValueError),
+            ):
+                desktop.members(z)
+
+    def test_rollback_and_success(self):
+        self.download()
+        incoming = desktop.stage(self.data, self.update)
+        games.write(self.root / "MBEMM.exe", b"old")
+        games.write(self.root / "_internal/old.dll", b"old runtime")
+        games.write(self.root / "unrelated.txt", b"other")
+
+        def fail():
+            raise OSError("launch failed")
+
+        with self.assertRaises(OSError):
+            desktop.replace_app(self.root, incoming, fail)
+        self.assertEqual((self.root / "MBEMM.exe").read_bytes(), b"old")
+        self.assertEqual((self.root / "_internal/old.dll").read_bytes(), b"old runtime")
+        desktop.replace_app(self.root, incoming, lambda: None)
+        self.assertEqual((self.root / "MBEMM.exe").read_bytes(), b"new")
+        self.assertFalse((self.root / "_internal/old.dll").exists())
+        self.assertEqual((self.data / "settings.json").read_bytes(), b"user data")
+        self.assertEqual((self.root / "unrelated.txt").read_bytes(), b"other")
+
+    def test_handoff_cleanup(self):
+        self.download()
+        folder = desktop.stage(self.data, self.update)
+        games.write(self.root / "MBEMM.exe", b"old")
+        games.write(self.root / "_internal/old.dll", b"old")
+        with (
+            patch.object(desktop.sys, "frozen", True, create=True),
+            patch.object(desktop.sys, "executable", str(folder / "MBEMM.exe")),
+            patch.object(pkg, "VERSION", "99.0.0"),
+            patch.object(desktop, "wait_for_exit"),
+            patch.object(desktop.subprocess, "Popen") as launch,
+        ):
+            desktop.finish_install(300)
+            self.assertEqual(launch.call_args.args[0][0], str(self.root / "MBEMM.exe"))
+            self.assertEqual((self.root / "MBEMM.exe").read_bytes(), b"new")
+            desktop.cleanup_install(self.data, 301, self.update.tag, folder.name)
+            self.assertFalse(folder.exists())
+            self.assertFalse(self.path.exists())
+            self.assertEqual((self.data / "settings.json").read_bytes(), b"user data")
+
+
+def update_asset(data):
+    tag = "v99.0.0"
+    return {
+        "tag_name": tag,
+        "assets": [
+            {
+                "name": desktop.ASSET,
+                "browser_download_url": f"https://github.com/{pkg.SELF}/releases/download/{tag}/{desktop.ASSET}",
+                "size": len(data),
+                "digest": "sha256:" + pkg.sha(data),
+            }
+        ],
+    }
 
 
 class PortableTests(unittest.TestCase):

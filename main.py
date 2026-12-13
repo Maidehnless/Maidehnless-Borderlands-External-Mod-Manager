@@ -2,11 +2,13 @@
 
 import json
 import logging
+import shutil
 import sys
+import threading
 import time
 import traceback
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressDialog,
+    QPushButton,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -92,6 +95,7 @@ def make_badge(status):
 
 class Window(QMainWindow):
     mod_status_changed = Signal()
+    manager_progress = Signal(int)
 
     def __init__(self, base=DATA, auto=True):
         super().__init__()
@@ -305,6 +309,10 @@ class Window(QMainWindow):
         self.manager_repo = button(
             "GitHub", link("https://github.com/" + pkg.SELF), "link"
         )
+        self.update_asset = None
+        self.update_button = button("Check updates", self.manager_action)
+        if not getattr(sys, "frozen", False):
+            self.update_button.hide()
         self.manager_desc = self.card(
             col,
             "Mod Manager   ·   v" + pkg.VERSION,
@@ -312,6 +320,7 @@ class Window(QMainWindow):
             if getattr(sys, "frozen", False)
             else "Checks for a newer GitHub release before opening.",
             self.manager_repo,
+            self.update_button,
             button(
                 "Open data folder",
                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.base))),
@@ -403,6 +412,7 @@ class Window(QMainWindow):
             progress.setMinimumDuration(0)
             progress.show()
         self.jobs.append((self.pool.submit(fn), done, progress, quiet, job_id))
+        return progress
 
     def poll(self):
         for job in self.jobs.copy():
@@ -411,12 +421,24 @@ class Window(QMainWindow):
                 continue
             self.jobs.remove(job)
             self.installing.discard(job_id)
+            cancelled = (
+                job_id == "manager-download" and progress and progress.wasCanceled()
+            )
             if progress:
                 progress.close()
                 progress.deleteLater()
+            if job_id in ("manager-check", "manager-download", "manager-install"):
+                self.update_button.setEnabled(True)
             try:
+                if cancelled:
+                    raise CancelledError()
                 done(f.result())
+            except CancelledError:
+                self.manager_release_reset()
+                self.note("Download cancelled.")
             except Exception as ex:  # noqa: BLE001 - report failures at the Qt callback boundary
+                if job_id in ("manager-check", "manager-download", "manager-install"):
+                    self.manager_release_reset()
                 if quiet:
                     self.note("Background check skipped • " + str(ex))
                 else:
@@ -476,21 +498,112 @@ class Window(QMainWindow):
         else:
             self.refresh()
         if getattr(sys, "frozen", False):
-            self.task(lambda: pkg.latest(pkg.SELF), self.manager_release, quiet=True)
+            self.check_manager(False)
         for k, v in self.vaults.items():
             if games.saved_root(k, v.p["root"]) is not None:
                 self.check_components(k)
                 self.check_mods(k, True)
 
+    def check_manager(self, manual=True):
+        self.update_button.setEnabled(False)
+        self.manager_desc.setText("Checking for updates…")
+        self.task(
+            lambda: pkg.latest(pkg.SELF),
+            self.manager_release,
+            "Checking MBEMM releases…" if manual else "",
+            quiet=not manual,
+            job_id="manager-check",
+        )
+
     def manager_release(self, release):
+        import desktop_update
+
+        self.update_button.setEnabled(True)
+        self.update_button.setText("Check updates")
+        self.update_button.setToolTip("")
+        self.update_asset = None
         tag = release["tag_name"]
-        if pkg.newer(tag, pkg.VERSION):
-            self.manager_desc.setText(
-                f"{tag} available. Download the Windows ZIP from GitHub."
-            )
-            self.note(f"MBEMM {tag} available • See Settings")
-        else:
+        try:
+            asset = desktop_update.from_release(release)
+        except ValueError as ex:
+            self.manager_desc.setText(f"{tag} • {ex}")
+            return
+        if not asset:
             self.manager_desc.setText("Up to date.")
+            return
+        self.update_asset = asset
+        self.update_button.setText("Update")
+        self.update_button.setToolTip("Download, install and restart MBEMM")
+        self.manager_desc.setText(
+            f"{tag} available   •   {asset.size / 1024**2:.1f} MiB   •   Restarts after updating"
+        )
+        self.note(f"MBEMM {tag} available • See Settings")
+
+    def manager_action(self):
+        asset = self.update_asset
+        if asset is None:
+            self.check_manager()
+            return
+        if self.install_blocked():
+            return
+        import desktop_update
+
+        cancel = threading.Event()
+        self.update_button.setEnabled(False)
+
+        def progress(received, total):
+            self.manager_progress.emit(min(999, received * 1000 // total))
+
+        def ready(folder):
+            if self.install_blocked():
+                shutil.rmtree(folder, ignore_errors=True)
+                return
+            self.save_window()
+            desktop_update.handoff(folder)
+            self.close()
+
+        def downloaded(path):
+            if self.install_blocked():
+                return
+            self.update_button.setEnabled(False)
+            self.task(
+                lambda: desktop_update.prepare_install(self.base, asset),
+                ready,
+                "Verifying MBEMM before installation and restart…",
+                job_id="manager-install",
+            )
+
+        dialog = self.task(
+            lambda: desktop_update.download(self.base, asset, progress, cancel),
+            downloaded,
+            f"Downloading MBEMM {asset.tag}  •  {asset.size / 1024**2:.1f} MiB",
+            job_id="manager-download",
+        )
+        dialog.setRange(0, 1000)
+        dialog.setAutoClose(False)
+        dialog.setCancelButton(QPushButton("Cancel"))
+        dialog.canceled.connect(cancel.set)
+        self.manager_progress.connect(dialog.setValue)
+
+    def install_blocked(self):
+        if (
+            self.sessions
+            or self.browser.pending
+            or any(j[2] for j in self.jobs)
+            or any(games.running(k) for k in GAMES)
+        ):
+            self.note("Close the game and finish downloads before installing.")
+            return True
+        return False
+
+    def manager_release_reset(self):
+        self.update_button.setEnabled(True)
+        self.update_button.setText("Update" if self.update_asset else "Check updates")
+        self.manager_desc.setText(
+            f"{self.update_asset.tag} available • Restarts after updating"
+            if self.update_asset
+            else "Unable to check for updates. Try again."
+        )
 
     def select(self, app, first=False):
         self.clear_selection()

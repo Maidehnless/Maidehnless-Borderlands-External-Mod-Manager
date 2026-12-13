@@ -18,6 +18,7 @@ if __name__ == "__main__":
             "Build Windows.bat",
             "build_desktop.py",
             "standalone.py",
+            "desktop_update.py",
             "requirements-build.txt",
             "Portable Readme.txt",
             "Licenses/Qt.txt",
