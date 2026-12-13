@@ -1,5 +1,6 @@
 """Offline tests. Never opens Steam or writes to a real installation."""
 
+import binascii
 import errno
 import io
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bootstrap
+import build_desktop
 import games
 import packages as pkg
 import portable
@@ -23,6 +25,28 @@ def archive(files):
         for k, v in files.items():
             z.writestr(k, v)
     return data.getvalue()
+
+
+def rar_archive(files):
+    """Tiny stored RAR5 fixture, with one-byte lengths for the test entries."""
+
+    def crc(data):
+        return binascii.crc32(data).to_bytes(4, "little")
+
+    def header(data):
+        body = bytes([len(data)]) + data
+        return crc(body) + body
+
+    result = b"Rar!\x1a\x07\x01\x00" + header(bytes([1, 0, 0]))
+    for name, payload in files:
+        path = name.encode()
+        fields = (
+            bytes([2, 2, len(payload), 4, len(payload), 32])
+            + crc(payload)
+            + bytes([0, 0, len(path)])
+        )
+        result += header(fields + path) + payload
+    return result + header(bytes([5, 4, 0]))
 
 
 def sample(name="Demo", sdk=False):
@@ -471,6 +495,186 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.validate(p, self.app)
 
+    def test_replacement_respects_panel_and_loader(self):
+        newer = pkg.parse("Demo.sdkmod", archive({"Demo/__init__.py": b"replacement"}))
+        self.v.add([sample("Demo", True)])
+        game = self.root / "sdk_mods/Demo.sdkmod"
+        local = self.v.available / "Demo.sdkmod"
+        self.v.add([newer], replace="demo")
+        self.assertFalse(self.v.p["mods"]["demo"]["active"])
+        self.assertFalse(game.exists())
+        self.assertEqual(local.read_bytes(), newer[1]["sdk_mods/Demo.sdkmod"])
+        self.v.activate(["demo"], True)
+        original = sample("Demo", True)
+        self.v.add([original], replace="demo")
+        self.assertFalse(local.exists())
+        self.assertTrue(self.v.p["mods"]["demo"]["active"])
+        self.assertEqual(game.read_bytes(), original[1]["sdk_mods/Demo.sdkmod"])
+        self.v.configure(enabled=False)
+        self.v.add([newer], replace="demo")
+        self.assertFalse(self.v.p["enabled"])
+        self.assertTrue(self.v.p["mods"]["demo"]["active"])
+        self.assertFalse(game.exists())
+        self.assertFalse(local.exists())
+        self.v.configure(enabled=True)
+        self.assertEqual(game.read_bytes(), newer[1]["sdk_mods/Demo.sdkmod"])
+
+    def test_replacement_failure_preserves_package_and_status(self):
+        original = sample()
+        self.v.add([original])
+        self.v.activate(["demo"], True)
+        mod = self.root / "sdk_mods/Demo"
+        with self.assertRaises(ValueError):
+            self.v.add([sample("Other")], replace="demo")
+        replacement = pkg.parse(
+            "Demo.zip", archive({"Demo/__init__.py": b"new", "Demo/z.py": b"new"})
+        )
+        apply = self.v.apply_file
+
+        def fail(root, k, h):
+            if k.endswith("/z.py") and h:
+                raise OSError("locked")
+            apply(root, k, h)
+
+        with patch.object(self.v, "apply_file", fail), self.assertRaises(OSError):
+            self.v.add([replacement], replace="demo")
+        stored = Vault(self.app, self.base).p["mods"]["demo"]
+        self.assertTrue(stored["active"])
+        self.assertEqual(stored["hash"], original[0]["hash"])
+        self.assertFalse((mod / "z.py").exists())
+        self.assertEqual(
+            (mod / "__init__.py").read_bytes(), original[1]["sdk_mods/Demo/__init__.py"]
+        )
+
+    def test_folder_detection_and_archive_priority(self):
+        folder = self.base / "Wrapper"
+        data = archive({"Unpacked/__init__.py": b"# ZIP"})
+        games.write(folder / "Demo.zip", data)
+        games.write(folder / "notes.txt", b"readme")
+        meta, payload = pkg.local(folder)
+        self.assertEqual(meta["file"], "Demo.zip")
+        self.assertEqual(payload, {"sdk_mods/Unpacked/__init__.py": b"# ZIP"})
+        games.write(folder / "more.zip", data)
+        with self.assertRaisesRegex(ValueError, "multiple archives"):
+            pkg.local(folder)
+        games.write(folder / "__init__.py", b"# Python")
+        meta, payload = pkg.local(folder)
+        self.assertEqual(meta["module"], "Wrapper")
+        self.assertEqual(payload["sdk_mods/Wrapper/Demo.zip"], data)
+        self.assertEqual(payload["sdk_mods/Wrapper/__init__.py"], b"# Python")
+
+    def test_rar_github_links_and_assets(self):
+        repo = "https://github.com/PyrexBLJ/blsdk-mods"
+        path = "main/AudioControl/AudioControl1_0_1.rar"
+        raw = "https://raw.githubusercontent.com/PyrexBLJ/blsdk-mods/" + path
+        for url in (
+            repo + "/blob/" + path + "?raw=true#L1",
+            repo + "/raw/" + path,
+            raw,
+        ):
+            self.assertEqual(pkg.options(url), [("AudioControl1_0_1.rar", raw, "", "")])
+        release = {
+            "tag_name": "1.0.1",
+            "assets": [
+                {
+                    "name": "AudioControl.RAR",
+                    "browser_download_url": repo
+                    + "/releases/download/1.0.1/AudioControl.RAR",
+                }
+            ],
+        }
+        with patch.object(pkg, "latest", return_value=release):
+            self.assertEqual(pkg.options(repo)[0][0], "AudioControl.RAR")
+        with (
+            patch.object(pkg, "latest", return_value={"assets": []}),
+            patch.object(
+                pkg,
+                "api",
+                side_effect=[
+                    {"default_branch": "main"},
+                    {"tree": [{"type": "blob", "path": path.split("/", 1)[1]}]},
+                ],
+            ),
+        ):
+            self.assertEqual(pkg.options(repo)[0][1], raw)
+
+    def test_rar_rejects_bad_paths_duplicates_size_and_html(self):
+        with patch.object(pkg, "rar_member") as extract:
+            for name in ("../test", "C:/file", "Demo/../evil", "Demo/CON.ini"):
+                with self.assertRaises(ValueError):
+                    pkg.readrar(rar_archive([(name, b"test")]))
+            with self.assertRaises(ValueError):
+                pkg.readrar(rar_archive([("A", b"1"), ("a", b"2")]))
+            with self.assertRaises(ValueError):
+                pkg.readrar(rar_archive([("A", b"123")]), limit=2)
+            with self.assertRaises(ValueError):
+                pkg.parse("Demo.rar", b"<html>")
+            extract.assert_not_called()
+
+    @unittest.skipUnless(
+        any(exe.is_file() for exe, _ in pkg.rar_tools()),
+        "Requires Windows tar or bsdtar",
+    )
+    def test_rar_import_refresh_update_and_deploy(self):
+        code = b'class Test(ModMenu.SDKMod):\r\n    Name: str = "Test Mod"\r\n    Version: str = "1.0.1"\r\n'
+        data = rar_archive([("Test/__init__.py", code), ("Test/test.txt", b"\x00\xff")])
+        url = "https://github.com/example/mods/blob/main/Test.rar"
+        with patch.object(pkg, "fetch", return_value=data) as fetch:
+            meta, files = pkg.download(pkg.options(url)[0])
+            fetch.assert_called_once_with(
+                "https://raw.githubusercontent.com/example/mods/main/Test.rar", ""
+            )
+            self.assertEqual(meta["name"], "Test Mod")
+            self.assertEqual(meta["version"], "1.0.1")
+            self.assertEqual(meta["hash"], pkg.sha(data))
+            self.assertEqual(files["sdk_mods/Test/test.txt"], b"\x00\xff")
+            self.assertFalse(meta["active"])
+            with patch.object(pkg, "latest", side_effect=OSError):
+                self.assertEqual(pkg.probe(meta), "current")
+            self.v.add([(meta, files)])
+            self.v.activate(["test"], True)
+            self.assertEqual(
+                (self.root / "sdk_mods/Test/__init__.py").read_bytes(), code
+            )
+        games.write(
+            self.v.available / "Bravo.rar",
+            rar_archive([("Bravo/__init__.py", b"file")]),
+        )
+        self.assertEqual(self.v.refresh_local(), (0, 1, []))
+        self.assertEqual(self.v.refresh_local(), (0, 0, []))
+
+    def test_loader_removal_survives_restart_backup_and_keeps_mods(self):
+        self.v.add([sample("Alpha"), sample("Beta", True)])
+        self.v.activate(["alpha"], True)
+        self.v.install(
+            "dx", "v2", {games.BIN + "dxgi.dll": b"g", games.BIN + "d3d9.dll": b"d"}
+        )
+        mod = self.root / "sdk_mods/Alpha/__init__.py"
+        config = self.root / "sdk_mods/settings/Alpha.json"
+        patch = self.root / games.BIN / "dxgi.dll"
+        games.write(mod, b"modified")
+        games.write(config, b"custom")
+        self.v.remove_loader()
+        self.assertFalse(mod.exists() or config.exists())
+        self.assertFalse((self.root / games.BIN / "ddraw.dll").exists())
+        self.assertEqual(patch.read_bytes(), b"g")
+        self.assertTrue((self.v.available / "Beta.sdkmod").exists())
+        v = Vault(self.app, self.base)
+        self.assertTrue(v.p["loader_removed"])
+        self.assertFalse(v.p["sdk"] or v.p["enabled"] or v.p["loader"])
+        self.assertTrue(v.p["mods"]["alpha"]["active"])
+        backup = self.base / "removed.zip"
+        v.backup(backup)
+        v.reset()
+        v.restore(backup, self.root)
+        self.assertTrue(v.p["loader_removed"])
+        v.install("sdk", "v3", SDK)
+        self.assertEqual(mod.read_bytes(), b"modified")
+        self.assertEqual(config.read_bytes(), b"custom")
+        self.assertTrue((v.available / "Beta.sdkmod").exists())
+        self.assertEqual(patch.read_bytes(), b"g")
+        self.assertNotIn("loader_removed", v.p)
+
     def test_update(self):
         m, _ = sample("Demo", True)
         m["url"] = "https://github.com/test/test/raw/main/Demo.sdkmod"
@@ -496,6 +700,29 @@ class ManagerTests(unittest.TestCase):
         ):
             self.v.reset()
         self.assertTrue(self.v.p["enabled"])
+
+    def test_frozen_paths_and_distribution(self):
+        bundle = self.base / "Portable MBEMM"
+        exe = bundle / "MBEMM.exe"
+        games.write(exe, b"placeholder")
+        games.write(bundle / "_internal/icons/back.webp", b"icon")
+        with (
+            patch.object(vault.sys, "frozen", True, create=True),
+            patch.object(vault.sys, "executable", str(exe)),
+        ):
+            self.assertEqual(
+                vault.data_directory(bundle / "_internal/vault.py"), bundle / "Data"
+            )
+        out = self.base / "app.zip"
+        build_desktop.package(bundle, out)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(
+                set(z.namelist()),
+                {"MBEMM/MBEMM.exe", "MBEMM/_internal/icons/back.webp"},
+            )
+        games.write(bundle / "Data/settings.json", b"private")
+        with self.assertRaises(ValueError):
+            build_desktop.package(bundle, self.base / "private.zip")
 
     def test_manager_update(self):
         data = archive(

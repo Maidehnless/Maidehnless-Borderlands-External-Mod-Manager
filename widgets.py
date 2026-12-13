@@ -2,7 +2,16 @@ import re
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QMimeData, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QDir,
+    QEvent,
+    QMimeData,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    QUrl,
+)
 from PySide6.QtGui import (
     QColor,
     QDrag,
@@ -23,8 +32,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QDialogButtonBox,
+    QFileSystemModel,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -32,12 +43,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTextEdit,
     QToolTip,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
 
 from games import GAMES
-from packages import HOME, LIMIT, fetch
+from packages import ARCHIVES, HOME, LIMIT, fetch
 
 ROOT = Path(__file__).resolve().parent
 STYLE = """
@@ -66,13 +78,18 @@ QPushButton#danger {background:#402329;color:#ff939b;border-color:#733740}
 QPushButton#danger:hover {background:#632e35}
 QPushButton#on {background:#18372f;color:#7be4ba;border-color:#295749}
 QPushButton#arrow {font-size:23px;padding:3px 10px}
-QPushButton:disabled,QPushButton#arrow:disabled {color:#687382;background:#202630;border-color:#2d3642}
+QPushButton:disabled,QPushButton#main:disabled,QPushButton#arrow:disabled {color:#687382;background:#202630;border-color:#2d3642}
 QListWidget,QLineEdit,QPlainTextEdit,QTextEdit {background:#11151b;color:#e9edf3;border:1px solid #323c49;border-radius:5px;padding:8px;selection-background-color:#405373}
 QListWidget {border:0;padding:3px;outline:none}
 QListWidget:focus,QLineEdit:focus {border:1px solid #ab8549}
 QListWidget::item {padding:10px 7px;border-bottom:1px solid #272f39}
 QListWidget::item:hover {background:#252e3b}
 QListWidget::item:selected {background:#463821;color:#ffd37a}
+QTreeView {background:#11151b;border:1px solid #323c49;border-radius:5px;outline:none}
+QTreeView::item {height:30px;padding:0 4px}
+QTreeView::item:hover {background:#252e3b}
+QTreeView::item:selected {background:#463821;color:#ffd37a}
+QHeaderView::section {background:#222b36;color:#becadd;border:0;padding:6px;font-weight:bold}
 QToolTip,QMenu {background:#252e3b;color:white;border:1px solid #515b69;padding:5px}
 QMenu::item {padding:7px 20px}
 QMenu::item:selected {background:#48556b}
@@ -156,6 +173,10 @@ class Panel(QListWidget):
     def menu(self, pos):
         it = self.itemAt(pos)
         if it:
+            if not it.isSelected():
+                self.host.clear_selection()
+                self.setCurrentItem(it)
+                it.setSelected(True)
             menu = QMenu(self)
             key = it.data(Qt.UserRole)
             menu.addAction("Properties", lambda: self.host.properties(key))
@@ -164,7 +185,7 @@ class Panel(QListWidget):
                 lambda: self.host.move_mods(not self.active),
             )
             menu.addSeparator()
-            menu.addAction("Delete", lambda: self.host.remove(key))
+            menu.addAction("Delete", self.host.delete_selected)
             menu.exec(self.viewport().mapToGlobal(pos))
 
     def keyPressEvent(self, e):
@@ -175,7 +196,14 @@ class Panel(QListWidget):
             and self.active
         ):
             self.host.move_mods(not self.active)
-        elif e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.currentItem():
+        elif e.key() == Qt.Key_Delete:
+            if not e.isAutoRepeat():
+                self.host.delete_selected()
+        elif (
+            e.key() in (Qt.Key_Return, Qt.Key_Enter)
+            and self.currentItem()
+            and self.currentItem().isSelected()
+        ):
             self.host.properties(self.currentItem().data(Qt.UserRole))
         else:
             super().keyPressEvent(e)
@@ -183,6 +211,7 @@ class Panel(QListWidget):
     def event(self, e):
         if e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Tab, Qt.Key_Backtab):
             other = self.host.panels[not self.active]
+            self.host.clear_selection(keep=other)
             other.setFocus()
             if not other.selectedItems() and other.count():
                 for index in range(other.count()):
@@ -220,6 +249,179 @@ class Panel(QListWidget):
         e.acceptProposedAction()
 
 
+class ModPicker(QDialog):
+    """Choose directories and archives together, with folders still navigable."""
+
+    def __init__(self, parent, start=None):
+        super().__init__(parent)
+        self.setWindowTitle("Select mod files or folders")
+        self.resize(750, 490)
+        self.setMinimumSize(570, 380)
+        self.paths = []
+        self.directory = None
+        self.current_mod = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+        nav, row = box()
+        self.up = button("↑  Up", self.go_up)
+        row.addWidget(self.up)
+        self.address = QLineEdit()
+        self.address.setAccessibleName("Folder or file path")
+        self.address.returnPressed.connect(self.go_to_address)
+        self.address.textEdited.connect(self.edit_path)
+        row.addWidget(self.address, 1)
+        layout.addWidget(nav)
+
+        body, row = box()
+        places, links = box(True, gap=6)
+        links.addWidget(button("This PC", lambda: self.navigate(None)))
+        downloads = Path.home()
+        for title, location in (
+            ("Home", QStandardPaths.HomeLocation),
+            ("Desktop", QStandardPaths.DesktopLocation),
+            ("Downloads", QStandardPaths.DownloadLocation),
+            ("Documents", QStandardPaths.DocumentsLocation),
+        ):
+            value = QStandardPaths.writableLocation(location)
+            if value and Path(value).is_dir():
+                path = Path(value)
+                if location == QStandardPaths.DownloadLocation:
+                    downloads = path
+                links.addWidget(button(title, lambda path=path: self.navigate(path)))
+        links.addStretch()
+        row.addWidget(places)
+
+        self.model = QFileSystemModel(self)
+        self.model.setReadOnly(True)
+        self.model.setFilter(
+            QDir.AllDirs | QDir.Files | QDir.Drives | QDir.NoDotAndDotDot
+        )
+        self.model.setNameFilters(["*" + ext for ext in ARCHIVES])
+        self.model.setNameFilterDisables(False)
+        self.view = QTreeView()
+        self.view.setAccessibleName("Mod files and folders")
+        self.view.setModel(self.model)
+        self.view.setRootIsDecorated(False)
+        self.view.setItemsExpandable(False)
+        self.view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.view.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.view.setSortingEnabled(True)
+        self.view.sortByColumn(0, Qt.AscendingOrder)
+        self.view.hideColumn(2)
+        self.view.header().setStretchLastSection(False)
+        self.view.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.view.setColumnWidth(1, 90)
+        self.view.setColumnWidth(3, 155)
+        self.view.doubleClicked.connect(self.open_item)
+        self.view.installEventFilter(self)
+        self.view.selectionModel().selectionChanged.connect(self.update_selection)
+        row.addWidget(self.view, 1)
+        layout.addWidget(body, 1)
+
+        bar, row = box()
+        self.hint = label("", "muted")
+        self.hint.setWordWrap(True)
+        row.addWidget(self.hint, 1)
+        row.addWidget(button("Cancel", self.reject))
+        self.submit = button("Import selected", self.choose, "main")
+        row.addWidget(self.submit)
+        layout.addWidget(bar)
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+        self.navigate(start if start and start.is_dir() else downloads)
+
+    def navigate(self, path):
+        self.view.selectionModel().clear()
+        self.directory = path
+        self.current_mod = bool(path and (path / "__init__.py").is_file())
+        self.up.setEnabled(path is not None)
+        self.address.setText(str(path) if path else "")
+        self.address.setPlaceholderText("This PC")
+        self.view.setRootIndex(self.model.setRootPath(str(path) if path else ""))
+        self.view.setFocus()
+        self.update_selection()
+
+    def go_up(self):
+        here = self.directory
+        self.navigate(here.parent if here and here != here.parent else None)
+
+    def edit_path(self):
+        self.view.clearSelection()
+        self.submit.setEnabled(False)
+        self.hint.setText("Press Enter to open the path.")
+
+    def go_to_address(self):
+        text = self.address.text().strip().strip('"')
+        if not text:
+            self.navigate(None)
+            return
+        try:
+            path = Path(text).expanduser()
+        except RuntimeError:
+            self.hint.setText("That folder could not be found.")
+            return
+        if self.directory and not path.is_absolute():
+            path = self.directory / path
+        if path.is_dir():
+            self.navigate(path.absolute())
+        elif path.is_file() and path.suffix.lower() in ARCHIVES:
+            self.paths = [path]
+            self.accept()
+        else:
+            self.hint.setText("Choose an existing folder, ZIP, RAR or .sdkmod file.")
+
+    def selected(self):
+        return [
+            Path(self.model.filePath(i))
+            for i in self.view.selectionModel().selectedRows()
+        ]
+
+    def update_selection(self):
+        paths = self.selected()
+        if paths:
+            self.address.setText(str(self.directory) if self.directory else "")
+        current = self.current_mod and not paths
+        self.submit.setText("Import this folder" if current else "Import selected")
+        self.submit.setEnabled(current or bool(paths and self.directory))
+        if not self.directory:
+            self.hint.setText("Double-click a drive to open it.")
+        elif len(paths) > 1:
+            self.hint.setText(f"{len(paths)} selected")
+        elif current:
+            self.hint.setText("This folder contains a mod.")
+        else:
+            self.hint.setText("Click to select. Double-click a folder to open it.")
+
+    def choose(self):
+        if not self.submit.isEnabled():
+            return
+        self.paths = self.selected() or [self.directory]
+        self.accept()
+
+    def open_item(self, index):
+        path = Path(self.model.filePath(index))
+        if path.is_dir():
+            self.navigate(path)
+        else:
+            self.choose()
+
+    def eventFilter(self, obj, event):
+        if obj is self.view and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Backspace:
+                self.go_up()
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                selected = self.view.selectionModel().selectedRows()
+                if len(selected) == 1 and not event.modifiers():
+                    self.open_item(selected[0])
+                else:
+                    self.choose()
+                return True
+        return super().eventFilter(obj, event)
+
+
 def properties_dialog(host, m):
     d = QDialog(host)
     d.setWindowTitle("Mod properties")
@@ -249,14 +451,29 @@ def properties_dialog(host, m):
     buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
     buttons.accepted.connect(d.accept)
     buttons.rejected.connect(d.reject)
-    fresh = buttons.addButton("Download fresh copy", QDialogButtonBox.ActionRole)
-    fresh.clicked.connect(lambda: d.done(2))
-    fresh.setEnabled(bool(m["url"] or m["repo"]))
-    fields["url"].textChanged.connect(
-        lambda *_: fresh.setEnabled(bool(fields["url"].text() or fields["repo"].text()))
-    )
+    download = buttons.addButton("Redownload Mod", QDialogButtonBox.ActionRole)
+
+    def sync_action():
+        same_source = all(
+            fields[k].text().strip() == m[k] for k in ("url", "repo", "version")
+        )
+        updating = same_source and host.mod_status(m) == "update"
+        download.setText("Update Mod" if updating else "Redownload Mod")
+        download.setEnabled(
+            bool(fields["url"].text().strip() or fields["repo"].text().strip())
+        )
+        download.setProperty("updating", updating)
+
+    download.clicked.connect(lambda: d.done(3 if download.property("updating") else 2))
+    for field in ("url", "repo", "version"):
+        fields[field].textChanged.connect(sync_action)
+    sync_action()
     form.addRow(buttons)
-    result = d.exec()
+    host.mod_status_changed.connect(sync_action)
+    try:
+        result = d.exec()
+    finally:
+        host.mod_status_changed.disconnect(sync_action)
     return result, {
         k: (w.toPlainText() if k == "description" else w.text()).strip()
         for k, w in fields.items()
@@ -296,7 +513,7 @@ class Page(QWebEnginePage):
             self.last = url.toString()
             if (
                 url.host() in ("github.com", "raw.githubusercontent.com")
-                and url.path().lower().endswith((".zip", ".sdkmod"))
+                and url.path().lower().endswith(ARCHIVES)
                 and "/tree/" not in url.path()
             ):
                 self.skip_failure = True
@@ -386,7 +603,7 @@ class Browser(QWidget):
         if url.host() in (
             "github.com",
             "raw.githubusercontent.com",
-        ) and url.path().lower().endswith((".zip", ".sdkmod")):
+        ) and url.path().lower().endswith(ARCHIVES):
             self.host.direct(url.toString())
         else:
             self.view.setUrl(url)
@@ -451,17 +668,17 @@ class Browser(QWidget):
     def receive(self, req):
         name = Path(req.suggestedFileName()).name
         if (
-            not name.lower().endswith((".zip", ".sdkmod"))
+            not name.lower().endswith(ARCHIVES)
             or req.totalBytes() > LIMIT
             or req.url().scheme() != "https"
         ):
             req.cancel()
-            self.host.note("Only SDK mod archives up to 512 MiB are supported.")
+            self.host.note("Choose a ZIP, RAR or .sdkmod file up to 512 MiB.")
             return
         app = self.host.app
         url = req.url().toString()
         if self.page.last and (
-            self.page.last.split("?")[0].lower().endswith((".zip", ".sdkmod"))
+            self.page.last.split("?")[0].lower().endswith(ARCHIVES)
             and ("githubusercontent.com" in req.url().host() or self.page.last == url)
         ):
             from urllib.parse import unquote

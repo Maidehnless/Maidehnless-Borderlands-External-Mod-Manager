@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QLockFile, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,8 +24,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressDialog,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 import games
@@ -35,6 +37,7 @@ from vault import DATA, Vault, modes, save
 from widgets import (
     STYLE,
     Browser,
+    ModPicker,
     Panel,
     Tile,
     box,
@@ -88,6 +91,8 @@ def make_badge(status):
 
 
 class Window(QMainWindow):
+    mod_status_changed = Signal()
+
     def __init__(self, base=DATA, auto=True):
         super().__init__()
         self._normal_bounds = None
@@ -101,6 +106,7 @@ class Window(QMainWindow):
         self.status = {}
         self.stopping = False
         self.jobs = []
+        self.last_import_dir = None
         self.installing = set()
         self.sessions = {}
         self.pool = ThreadPoolExecutor(4)
@@ -142,16 +148,18 @@ class Window(QMainWindow):
         self.stack.addWidget(self.browser)
         self.config_page()
         self.settings_page()
-        self.message = label("", "muted")
-        self.message.setContentsMargins(22, 5, 22, 10)
-        col.addWidget(self.message)
         footer, row = box(False, "bar", 10)
         row.addWidget(label("MBEMM   v" + pkg.VERSION, "muted"))
         row.addWidget(button("GitHub", link("https://github.com/" + pkg.SELF), "link"))
         manager_logs = button("Logs", lambda: self.logs(manager=True))
         manager_logs.setToolTip("MBEMM logs")
         row.addWidget(manager_logs)
-        row.addStretch()
+        self.message = label("", "muted")
+        self.message.setAlignment(Qt.AlignCenter)
+        self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        row.addWidget(self.message, 1)
+        self.notice_timer = QTimer(self, interval=4500, singleShot=True)
+        self.notice_timer.timeout.connect(self.clear_notice)
         self.loader_label = label("", "muted")
         row.addWidget(self.loader_label)
         row.addWidget(button("GitHub", link("https://github.com/" + pkg.SDK), "link"))
@@ -163,6 +171,12 @@ class Window(QMainWindow):
         self.tick = QTimer(self, interval=300)
         self.tick.timeout.connect(self.poll)
         self.tick.start()
+        # Keep Python event filtering off Chromium's internal objects.
+        for area in (header, footer, self.stack.widget(0)):
+            for widget in [area, *area.findChildren(QWidget)]:
+                widget.installEventFilter(self)
+        self.installEventFilter(self)
+        QApplication.instance().applicationStateChanged.connect(self.application_state)
         if auto:
             QTimer.singleShot(0, self, self.begin)
 
@@ -172,6 +186,7 @@ class Window(QMainWindow):
 
     def mods_page(self):
         page, col = box(True, pad=22, gap=14)
+        col.setContentsMargins(22, 18, 22, 10)
         top, row = box()
         row.addWidget(label("Mods", "hero"))
         self.loader = button("", self.toggle_loader)
@@ -198,7 +213,9 @@ class Window(QMainWindow):
                 controls, c = box(True)
                 c.addStretch()
                 for on, s in [(True, "→"), (False, "←")]:
-                    b = button(s, lambda on=on: self.move_mods(on), "arrow")
+                    b = button(
+                        s, lambda on=on: self.move_mods(on, advance=False), "arrow"
+                    )
                     b.setToolTip("Enable selected" if on else "Disable selected")
                     self.arrows[on] = b
                     c.addWidget(b)
@@ -218,7 +235,7 @@ class Window(QMainWindow):
             hint = label(
                 "Move a mod here to enable it"
                 if active
-                else "Drop a folder, .zip or .sdkmod here",
+                else "Drop a folder, ZIP, RAR or .sdkmod here",
                 "muted",
             )
             hint.setParent(w.viewport())
@@ -247,7 +264,7 @@ class Window(QMainWindow):
         col.addWidget(label("Game Config", "hero"))
         self.directory = self.card(
             col,
-            "Game directory",
+            "Game Directory",
             "",
             button("Detect", self.detect),
             button("Browse…", self.browse),
@@ -285,24 +302,42 @@ class Window(QMainWindow):
             button("Mod Backup", self.backup),
             button("Restore Backup", self.restore),
         )
-        self.card(
+        self.manager_repo = button(
+            "GitHub", link("https://github.com/" + pkg.SELF), "link"
+        )
+        self.manager_desc = self.card(
             col,
             "Mod Manager   ·   v" + pkg.VERSION,
-            "Checks for a newer GitHub release before opening.",
-            button("GitHub", link("https://github.com/" + pkg.SELF), "link"),
+            "Checks for new releases on startup."
+            if getattr(sys, "frozen", False)
+            else "Checks for a newer GitHub release before opening.",
+            self.manager_repo,
             button(
                 "Open data folder",
                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.base))),
             ),
         )
-        self.sdk_button = button("", self.toggle_loader)
+        self.install_sdk = button(
+            "Install Loader", lambda: self.component(self.app, "sdk", True), "main"
+        )
+        self.remove_sdk = button("Remove Loader", self.remove_loader, "danger")
+        self.reinstall_sdk = button(
+            "Reinstall Loader",
+            lambda: self.component(self.app, "sdk", True, force=True),
+        )
+        self.sdk_link = button("GitHub", link("https://github.com/" + pkg.SDK), "link")
+        self.check_sdk = button(
+            "Check updates", lambda: self.component(self.app, "sdk", True)
+        )
         self.sdk_desc = self.card(
             col,
             "Mod Loader",
             "",
-            button("GitHub", link("https://github.com/" + pkg.SDK), "link"),
-            button("Check updates", lambda: self.check_components(self.app, True)),
-            self.sdk_button,
+            self.sdk_link,
+            self.check_sdk,
+            self.remove_sdk,
+            self.reinstall_sdk,
+            self.install_sdk,
         )
         self.card(
             col,
@@ -320,14 +355,24 @@ class Window(QMainWindow):
         col.addStretch()
         self.stack.addWidget(page)
 
+    def clear_notice(self):
+        self.notice_timer.stop()
+        self.message.clear()
+        self.message.setToolTip("")
+
     def note(self, text):
-        self.message.setToolTip(text)
-        self.message.setText(
-            self.message.fontMetrics().elidedText(
-                text, Qt.ElideRight, self.width() - 55
+        self.clear_notice()
+        if text:
+            self.message.setToolTip(text)
+            self.message.setText(
+                self.message.fontMetrics().elidedText(
+                    " ".join(text.splitlines()),
+                    Qt.ElideRight,
+                    max(1, self.message.width() - 6),
+                )
             )
-        )
-        logger.info("%s", text)
+            self.notice_timer.start()
+            logger.info("%s", text)
 
     def error(self, ex):
         logger.error("%s", "".join(traceback.format_exception(ex)))
@@ -426,12 +471,25 @@ class Window(QMainWindow):
             self.select(list(GAMES)[chosen - 1], first=True)
         else:
             self.refresh()
+        if getattr(sys, "frozen", False):
+            self.task(lambda: pkg.latest(pkg.SELF), self.manager_release, quiet=True)
         for k, v in self.vaults.items():
             if v.p["root"]:
                 self.check_components(k)
                 self.check_mods(k, True)
 
+    def manager_release(self, release):
+        tag = release["tag_name"]
+        if pkg.newer(tag, pkg.VERSION):
+            self.manager_desc.setText(
+                f"{tag} available. Download the Windows ZIP from GitHub."
+            )
+            self.note(f"MBEMM {tag} available • See Settings")
+        else:
+            self.manager_desc.setText("Up to date.")
+
     def select(self, app, first=False):
+        self.clear_selection()
         self.app = app
         self.prefs["last"] = app
         save(self.pref, self.prefs)
@@ -478,18 +536,38 @@ class Window(QMainWindow):
             + version
             + ("   •   " + ("On" if sdk else "Off") if p["sdk"] else "")
         )
-        for b in (self.loader, self.sdk_button):
-            b.setText(
-                ("Loader on" if sdk else "Loader off") if p["sdk"] else "Install loader"
-            )
-            b.setObjectName("on" if sdk else "")
-            b.style().unpolish(b)
-            b.style().polish(b)
-            b.setToolTip(
-                "Click to disable the loader"
-                if sdk
-                else "Install or restore the loader"
-            )
+        installed = bool(p["sdk"])
+        self.loader.setText(
+            ("Loader on" if sdk else "Loader off") if installed else "Install loader"
+        )
+        self.loader.setObjectName("on" if sdk else "")
+        self.loader.style().unpolish(self.loader)
+        self.loader.style().polish(self.loader)
+        self.loader.setToolTip(
+            "Click to disable the loader" if sdk else "Install or restore the loader"
+        )
+        for control in (
+            self.sdk_link,
+            self.check_sdk,
+            self.remove_sdk,
+            self.reinstall_sdk,
+        ):
+            control.setVisible(installed)
+        self.install_sdk.setVisible(not installed)
+        status = "Not installed"
+        if installed:
+            state = "Enabled" if sdk else "Disabled"
+            if sdk and not all(
+                Path(p["root"], f).is_file()
+                for f in (
+                    games.BIN + "ddraw.dll",
+                    games.BIN + "Plugins/unrealsdk.dll",
+                    "sdk_mods/__main__.py",
+                )
+            ):
+                state = "Files missing"
+            status = f"Willow2  {version}   •   {state}"
+        self.sdk_desc.setText(status)
         self.directory.setText(p["root"] or "No installation selected")
         self.scan_button.setToolTip(f"Scan sdk_mods and {self.v.available}")
         self.dx.setText("Disable" if dx else "Enable")
@@ -505,9 +583,6 @@ class Window(QMainWindow):
             if p["root"]
             else "Choose a directory in Game Config to finish setup."
         )
-        self.sdk_desc.setText(
-            "Willow2  " + version + "   •   " + ("Enabled" if sdk else "Disabled")
-        )
         try:
             self.key.setText(games.console(self.app))
             self.ini_desc.setText("WillowGame / Config / WillowInput.ini")
@@ -519,6 +594,12 @@ class Window(QMainWindow):
         self.ini_desc.setToolTip(str(games.ini(self.app)))
         self.fill()
 
+    def mod_status(self, mod):
+        key = (self.app, mod["module"].casefold(), mod["hash"])
+        return self.status.get(
+            key, "tracked" if mod["url"] or mod["repo"] else "manual"
+        )
+
     def fill(self):
         for active, w in self.panels.items():
             chosen = {it.data(Qt.UserRole) for it in w.selectedItems()}
@@ -529,10 +610,7 @@ class Window(QMainWindow):
             ):
                 if bool(m["active"]) != active:
                     continue
-                flag = self.status.get(
-                    (self.app, key, m["hash"]),
-                    "tracked" if m["url"] or m["repo"] else "manual",
-                )
+                flag = self.mod_status(m)
                 ver = "     " + m["version"] if m["version"] else ""
                 item = QListWidgetItem(
                     self.badges[flag],
@@ -555,6 +633,39 @@ class Window(QMainWindow):
         self.filter()
         self.selection()
 
+    def application_state(self, state):
+        if state == Qt.ApplicationInactive:
+            self.clear_selection()
+
+    def clear_selection(self, keep=None):
+        for panel in self.panels.values():
+            if panel is not keep:
+                panel.selectionModel().clear()
+
+    def eventFilter(self, obj, event):
+        if (
+            event.type()
+            in (QEvent.MouseButtonPress, QEvent.NonClientAreaMouseButtonPress)
+            and isinstance(obj, QWidget)
+            and obj.window() is self
+            and self.stack.currentIndex() == 0
+        ):
+            # Handle a row with Qt's normal range and drag selection.
+            for panel in self.panels.values():
+                if obj is panel.viewport() and (
+                    item := panel.itemAt(event.position().toPoint())
+                ):
+                    if not (
+                        event.modifiers() & Qt.ControlModifier
+                        or event.button() == Qt.RightButton
+                        and item.isSelected()
+                    ):
+                        self.clear_selection(keep=panel)
+                    return False
+            if obj not in self.arrows.values() or event.button() != Qt.LeftButton:
+                self.clear_selection()
+        return super().eventFilter(obj, event)
+
     def selection(self):
         for on, b in self.arrows.items():
             b.setEnabled(bool(self.panels[not on].selectedItems()))
@@ -567,6 +678,8 @@ class Window(QMainWindow):
                 item.setHidden(
                     self.search.text().casefold() not in item.text().casefold()
                 )
+                if item.isHidden() and item.isSelected():
+                    item.setSelected(False)
                 count += not item.isHidden()
             self.counts[active].setText(str(count))
             self.hints[active].setVisible(w.count() == 0)
@@ -692,37 +805,80 @@ class Window(QMainWindow):
 
         self.action(scan)
 
-    def move_mods(self, on):
+    def move_mods(self, on, advance=True):
         src = self.panels[not on]
         row = src.currentRow()
         keys = [it.data(Qt.UserRole) for it in src.selectedItems() if not it.isHidden()]
         if not keys:
             return
         if self.action(lambda: self.v.activate(keys, on)):
-            self.message.clear()
-            self.message.setToolTip("")
+            self.clear_notice()
             logger.info(
                 "Profile %s • %s %s",
                 self.app,
                 "enabled" if on else "disabled",
                 ", ".join(keys),
             )
-            if src.count():
+            self.clear_selection()
+            if advance and src.count():
                 src.setCurrentRow(max(0, min(row, src.count() - 1)))
             src.setFocus()
 
-    def remove(self, key):
-        if confirm(
+    def delete_selected(self):
+        keys = [
+            item.data(Qt.UserRole)
+            for panel in self.panels.values()
+            for item in panel.selectedItems()
+            if not item.isHidden()
+        ]
+        if not keys:
+            return
+        v = self.v
+        selected = {key: v.p["mods"][key] for key in keys}
+        count = len(keys)
+        title = "Delete mod" if count == 1 else f"Delete {count} mods"
+        names = [
+            "• " + " ".join(m["name"].split())[:85] + "  (" + m["module"] + ")"
+            for m in list(selected.values())[:8]
+        ]
+        if count > 8:
+            names.append(f"… and {count - 8} more")
+        if not confirm(
             self,
-            "Delete mod?",
-            "Delete this downloaded mod and its managed files from this profile?",
+            title + "?",
+            title
+            + " and remove the managed files from this profile?\n\n"
+            + "\n".join(names),
         ):
-            self.action(
-                lambda: self.v.change(lambda p: p["mods"].pop(key)), "Mod deleted."
-            )
+            return
+
+        def delete(p):
+            for key, old in selected.items():
+                live = p["mods"].get(key)
+                if (
+                    not live
+                    or live["hash"] != old["hash"]
+                    or live["active"] != old["active"]
+                ):
+                    raise ValueError(
+                        "The selection changed. Review the list and try again."
+                    )
+                del p["mods"][key]
+
+        if self.action(
+            lambda: v.change(delete),
+            "Mod deleted." if count == 1 else f"{count} mods deleted.",
+            v.app,
+        ):
+            for key, old in selected.items():
+                self.status.pop((v.app, key, old["hash"]), None)
+            logger.info("Profile %s • deleted %s", v.app, ", ".join(keys))
 
     def properties(self, key):
-        m = self.v.p["mods"][key]
+        v = self.v
+        m = v.p["mods"][key]
+        if self.mod_status(m) == "tracked":
+            self.check_mods(v.app, quiet=True, only=key)
         result, fields = properties_dialog(self, m)
         if not result:
             return
@@ -739,30 +895,51 @@ class Window(QMainWindow):
                 )
             )
             return
-        self.status.pop((self.app, key, m["hash"]), None)
-        if (
-            self.action(
-                lambda: self.v.change(lambda p: p["mods"][key].update(fields)),
-                "Properties saved.",
+        status_key = (v.app, key, m["hash"])
+        if result == 1:
+            saved = self.action(
+                lambda: v.change(lambda p: p["mods"][key].update(fields)), app=v.app
             )
-            and result == 2
-            and confirm(
-                self,
-                "Fresh copy",
-                "Replace the current mod contents and disable it? Back up modified files first.",
-            )
+            if not saved:
+                return
+            self.clear_notice()
+            if any(fields[f] != m[f] for f in ("url", "repo", "version")):
+                self.status.pop(status_key, None)
+                self.fill()
+            return
+
+        updating = result == 3
+        title = "Update Mod" if updating else "Redownload Mod"
+        panel = "Active Mods" if m["active"] else "Available Mods"
+        if not confirm(
+            self,
+            title,
+            f"Replace this mod’s files and keep it in {panel}? Back up any local edits first.",
         ):
-            v = self.v
-            m = v.p["mods"][key]
-            self.task(
-                lambda: pkg.download(pkg.candidate(m)),
-                lambda item: self.action(
-                    lambda: v.add([item], key),
-                    "Fresh copy imported as disabled.",
-                    v.app,
-                ),
-                "Downloading replacement…",
-            )
+            return
+        source = {**m, **fields}
+
+        def finish(item):
+            def install():
+                original = v.p["mods"].get(key)
+                if original is None or original["hash"] != m["hash"]:
+                    raise ValueError(
+                        "The original mod changed during the download. Open Properties again."
+                    )
+                v.add([item], replace=key)
+                self.status.pop(status_key, None)
+                installed = v.p["mods"][key]
+                result_text = "updated" if updating else "redownloaded"
+                location = "Active Mods" if installed["active"] else "Available Mods"
+                self.note(f"{installed['name']} {result_text}   •   {location}")
+
+            self.action(install, app=v.app)
+
+        self.task(
+            lambda: pkg.download(pkg.candidate(source)),
+            finish,
+            "Updating mod…" if updating else "Redownloading mod…",
+        )
 
     def import_dialog(self):
         d = QDialog(self)
@@ -771,34 +948,29 @@ class Window(QMainWindow):
         col = QVBoxLayout(d)
         col.setContentsMargins(20, 20, 20, 20)
         col.setSpacing(14)
-        col.addWidget(label("Import disabled mods", "hero"))
+        col.addWidget(label("Import mods", "hero"))
         col.addWidget(
             label(
-                "Choose an SDK package or paste a GitHub repository or download link.",
+                "ZIP and RAR files are extracted automatically.",
                 "muted",
             )
         )
-        line, r = box()
-        r.addWidget(button("Select files…", lambda: d.done(1)))
-        r.addWidget(button("Select folder…", lambda: d.done(2)))
-        col.addWidget(line)
+        col.addWidget(button("Select files or folders…", lambda: d.done(1)))
+        col.addWidget(label("Or paste a GitHub repository or download link.", "muted"))
         url = QLineEdit()
         url.setPlaceholderText("https://github.com/owner/repository")
         col.addWidget(url)
-        b = button("Import from link", lambda: d.done(3), "main")
+        b = button("Import from link", lambda: d.done(2), "main")
         b.setDefault(True)
         col.addWidget(b)
         choice = d.exec()
         if choice == 1:
-            paths = QFileDialog.getOpenFileNames(
-                self, "Select mods", "", "SDK mods (*.sdkmod *.zip)"
-            )[0]
-            self.import_paths(list(map(Path, paths)))
-        elif choice == 2:
-            path = QFileDialog.getExistingDirectory(self, "Select a mod folder")
-            if path:
-                self.import_paths([Path(path)])
-        elif choice == 3 and url.text().strip():
+            picker = ModPicker(self, self.last_import_dir)
+            if picker.exec():
+                self.last_import_dir = picker.paths[0].parent
+                self.import_paths(picker.paths)
+            picker.deleteLater()
+        elif choice == 2 and url.text().strip():
             app = self.app
 
             def choose(items):
@@ -852,9 +1024,14 @@ class Window(QMainWindow):
             app,
         )
 
-    def check_mods(self, app=None, quiet=False):
+    def check_mods(self, app=None, quiet=False, only=None):
         app = app or self.app
-        mods = list(self.vaults[app].p["mods"].items())
+        profile_mods = self.vaults[app].p["mods"]
+        mods = (
+            [(only, profile_mods[only])]
+            if only is not None
+            else list(profile_mods.items())
+        )
 
         def work():
             found = {}
@@ -871,9 +1048,19 @@ class Window(QMainWindow):
             return found
 
         def done(found):
+            # A previous check can finish after the mod was replaced or its
+            # source edited. Never apply that result to a different package.
+            current = self.vaults[app].p["mods"]
+            for key, previous in mods:
+                entry = current.get(key)
+                if not entry or any(
+                    entry[k] != previous[k] for k in ("hash", "repo", "url", "version")
+                ):
+                    found.pop((app, key, previous["hash"]), None)
             self.status.update(found)
             if app == self.app:
                 self.fill()
+                self.mod_status_changed.emit()
                 if not quiet or "update" in found.values():
                     self.note(
                         f"Checked {len(found)} sources   •   {list(found.values()).count('update')} updates   •   {list(found.values()).count('unknown')} unavailable"
@@ -886,6 +1073,7 @@ class Window(QMainWindow):
     def set_root(self, root, method, app=None):
         app = app or self.app
         v = self.vaults[app]
+        auto_install = not v.p.get("loader_removed") or Path(v.p["root"]) != Path(root)
         if (
             v.p["root"]
             and Path(v.p["root"]) != Path(root)
@@ -904,6 +1092,7 @@ class Window(QMainWindow):
                 "Game directory saved • " + str(root),
                 app,
             )
+            and auto_install
             and not v.p["sdk"]
         ):
             self.component(app, "sdk", True)
@@ -947,7 +1136,16 @@ class Window(QMainWindow):
         else:
             self.note("Choose a game directory first.")
 
-    def component(self, app, kind, manual=False, then=None):
+    def remove_loader(self):
+        v = self.v
+        if v.p["sdk"] and confirm(
+            self,
+            "Remove Loader?",
+            "Remove Willow2 from this game? Your mods, active selections and mod settings will be kept for the next installation.",
+        ):
+            self.action(v.remove_loader, "Loader removed.", v.app)
+
+    def component(self, app, kind, manual=False, then=None, *, force=False):
         v = self.vaults[app]
         old = v.p[kind]
         directory = v.p["root"]
@@ -955,7 +1153,7 @@ class Window(QMainWindow):
             self.note("Set the game directory first.")
             self.tab(2)
             return
-        job_id = (app, kind, directory)
+        job_id = (app, kind, directory, force)
         if job_id in self.installing:
             return
         sdk = kind == "sdk"
@@ -964,7 +1162,7 @@ class Window(QMainWindow):
         def work():
             release = pkg.latest(pkg.SDK if sdk else pkg.DX)
             tag = release["tag_name"]
-            if old and not pkg.newer(tag, old):
+            if old and not force and not pkg.newer(tag, old):
                 return None
             files = (
                 pkg.loader(pkg.asset(release, r"willow2-sdk\.zip"))
@@ -992,14 +1190,21 @@ class Window(QMainWindow):
         self.task(
             work,
             done,
-            ("Checking " if old else "Installing ") + title + "…" if manual else "",
+            ("Reinstalling " if force else "Checking " if old else "Installing ")
+            + title
+            + "…"
+            if manual
+            else "",
             not manual,
             job_id,
         )
 
     def check_components(self, app, manual=False):
         v = self.vaults[app]
-        if v.p["sdk"] or (
+        if v.p.get("loader_removed"):
+            if manual:
+                self.note("Loader removed. Use Install Loader in Settings.")
+        elif v.p["sdk"] or (
             v.p["root"] and Path(v.p["root"], games.BIN, GAMES[app][1]).is_file()
         ):
             self.component(app, "sdk", manual)
@@ -1217,6 +1422,9 @@ class Window(QMainWindow):
             return
         self.save_window()
         self.stopping = True
+        QApplication.instance().applicationStateChanged.disconnect(
+            self.application_state
+        )
         self.tick.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.browser.view.setPage(None)
@@ -1249,7 +1457,10 @@ def main():
     app.setApplicationName("MBEMM")
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
-    if not Path(__file__).with_name("portable.py").is_file():
+    if (
+        not getattr(sys, "frozen", False)
+        and not Path(__file__).with_name("portable.py").is_file()
+    ):
         QMessageBox.information(
             None,
             "MBEMM portable upgrade",
@@ -1267,6 +1478,7 @@ def main():
             f"{exc}\nUse a writable folder and close the old manager.",
         )
         sys.exit(1)
+    pkg.TEMP = DATA / "Temp"
     lock = QLockFile(str(DATA / "manager.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):

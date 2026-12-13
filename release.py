@@ -15,6 +15,14 @@ if __name__ == "__main__":
     with zipfile.ZipFile(HERE / "MBEMM.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for file in FILES + [
             "Run MBEMM.bat",
+            "Build Windows.bat",
+            "build_desktop.py",
+            "standalone.py",
+            "requirements-build.txt",
+            "Portable Readme.txt",
+            "Licenses/Qt.txt",
+            "Licenses/LGPL-3.txt",
+            "Licenses/GPL-3.txt",
             "bootstrap.py",
             "README.md",
             "test_manager.py",

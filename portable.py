@@ -193,7 +193,7 @@ def setup():
     # Use python -m pip. The pip.exe shortcut may reference the old location
     # after moving the MBEMM folder.
     if not works(
-        "import PySide6.QtWebEngineWidgets,psutil,packaging;assert PySide6.__version__=='6.11.3'"
+        "import PySide6.QtWebEngineWidgets,psutil,packaging,rarfile;assert rarfile.__version__=='4.5' and PySide6.__version__=='6.11.3'"
     ):
         print("Installing MBEMM dependencies. This can take a few minutes.", flush=True)
         subprocess.run(

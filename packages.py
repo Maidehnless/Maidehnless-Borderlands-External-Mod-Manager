@@ -1,10 +1,16 @@
 """Inspect packages as data. Never import code from the mods."""
 
+import binascii
 import hashlib
 import json
+import os
 import re
+import shutil
 import stat
+import subprocess
 import tarfile
+import tempfile
+import threading
 import tomllib
 import zipfile
 from io import BytesIO
@@ -13,11 +19,14 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
+import rarfile
 from packaging.version import InvalidVersion, Version
 
 from games import BIN, checked
 
-VERSION = "0.2.2"
+VERSION = "0.2.6"
+ARCHIVES = (".zip", ".sdkmod", ".rar")
+TEMP = None
 SELF = "Maidehnless/Maidehnless-Borderlands-External-Mod-Manager"
 SDK = "bl-sdk/willow2-mod-manager"
 DX = "doitsujin/dxvk"
@@ -92,6 +101,21 @@ def asset(release, pattern):
     return fetch(a["browser_download_url"], a.get("digest"))
 
 
+def direct_url(url):
+    """Resolve a GitHub file page without requesting its HTML or a redirect."""
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.hostname in ("github.com", "www.github.com"):
+        match = re.fullmatch(r"/([\w.-]+/[\w.-]+)/(?:blob|raw)/(.+)", parts.path)
+        if match:
+            return (
+                "https://raw.githubusercontent.com/"
+                + match[1]
+                + "/"
+                + quote(unquote(match[2]), safe="/")
+            )
+    return url
+
+
 def options(url):
     """Return (label, stable download link, tag, digest) choices for repository or direct link."""
     url = url.strip()
@@ -114,7 +138,7 @@ def options(url):
                     a.get("digest"),
                 )
                 for a in release["assets"]
-                if a["name"].lower().endswith((".zip", ".sdkmod"))
+                if a["name"].lower().endswith(ARCHIVES)
             ]
             if items:
                 return items
@@ -136,7 +160,7 @@ def options(url):
                 "",
             )
             for t in tree
-            if t["type"] == "blob" and t["path"].lower().endswith((".sdkmod", ".zip"))
+            if t["type"] == "blob" and t["path"].lower().endswith(ARCHIVES)
         ]
         return items or [
             (
@@ -148,9 +172,7 @@ def options(url):
         ]
     if urlsplit(url).scheme != "https":
         raise ValueError("Enter a GitHub repository or HTTPS download link.")
-    return [
-        (path.split("/")[-1], url.replace("/blob/", "/raw/", 1) if r else url, "", "")
-    ]
+    return [(path.split("/")[-1], direct_url(url), "", "")]
 
 
 def candidate(m):
@@ -211,6 +233,100 @@ def readzip(data, limit=LIMIT):
     return out
 
 
+def rar_tools():
+    # Use only the OS tool or a standard installation on Windows.
+    if os.name == "nt":
+        yield Path(os.environ["SystemRoot"]) / "System32/tar.exe", ["-xOqf"]
+        yield (
+            Path(os.environ["ProgramFiles"]) / "7-Zip/7z.exe",
+            ["e", "-so", "-spd", "-bb0", "-p-", "--"],
+        )
+    elif path := shutil.which("bsdtar"):
+        yield Path(path), ["-xOqf"]
+
+
+def rar_member(path, info):
+    # Stream only this member to stdout. No archive path is ever extracted to disk.
+    for program, flags in rar_tools():
+        if not program.is_file():
+            continue
+        command = [str(program), *flags, str(path)]
+        if flags == ["-xOqf"]:
+            command.append("--")
+        command.append(info.filename)
+        with subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process:
+            timeout = threading.Timer(60, process.kill)
+            timeout.start()
+            try:
+                data = process.stdout.read(info.file_size + 1)
+                if len(data) != info.file_size:
+                    process.kill()
+                    continue
+                if process.wait() != 0:
+                    continue
+                if info.CRC is not None and binascii.crc32(data) != info.CRC:
+                    continue
+                return data
+            finally:
+                timeout.cancel()
+    raise ValueError(
+        "Could not unpack "
+        + info.filename
+        + ". Check the RAR file or install 64-bit 7-Zip in its default location."
+    )
+
+
+def readrar(data, limit=LIMIT):
+    entries = []
+    seen = set()
+    total = 0
+    try:
+        with rarfile.RarFile(BytesIO(data), errors="strict") as archive:
+            if archive.needs_password() or len(archive.volumelist()) != 1:
+                raise ValueError("Encrypted or multi-part RARs are unsupported.")
+            for info in archive.infolist():
+                name = info.filename.rstrip("/")
+                checked(Path("__archive_only__"), name)
+                if (
+                    info.file_redir
+                    or info.is_symlink()
+                    or not (info.is_file() or info.is_dir())
+                    or name.casefold() in seen
+                ):
+                    raise ValueError("Linked, unusual or duplicate RAR entry: " + name)
+                seen.add(name.casefold())
+                total += info.file_size
+                if info.file_size < 0 or total > limit or len(seen) > 25000:
+                    raise ValueError("Archive too large.")
+                if info.is_file():
+                    entries.append(info)
+    except rarfile.Error as ex:
+        raise ValueError(
+            "Cannot read RAR. Use an intact, unencrypted single archive."
+        ) from ex
+    with tempfile.TemporaryDirectory(dir=TEMP) as temp:
+        path = Path(temp) / "source.rar"
+        path.write_bytes(data)
+        return {i.filename: rar_member(path, i) for i in entries}
+
+
+def unpack(data):
+    if data.startswith(b"Rar!\x1a\x07"):
+        return readrar(data)
+    try:
+        return readzip(data)
+    except zipfile.BadZipFile as ex:
+        raise ValueError(
+            "Expected a valid ZIP, RAR or .sdkmod file. Check the download link."
+        ) from ex
+
+
 def loader(data):
     files = readzip(data)
     if (
@@ -256,12 +372,24 @@ def local(path):
             if size > LIMIT or len(files) > 25000:
                 raise ValueError("Folder too large.")
             files[k] = f.read_bytes()
+    # Some downloads arrive inside a wrapper directory. Prefer a real mod
+    # folder over an archive included as an asset or backup inside that mod.
+    if not any(k.split("/")[-1] == "__init__.py" for k in files):
+        archives = [k for k in files if k.lower().endswith(ARCHIVES)]
+        if len(archives) == 1:
+            name = archives[0]
+            return parse(Path(name).name, files[name])
+        if len(archives) > 1:
+            raise ValueError(
+                "This folder contains multiple archives. Open it and select the mods to import."
+            )
     return parse(path.name, files)
 
 
 def parse(filename, data, url="", tag=""):
     folder = isinstance(data, dict)
-    files = data if folder else readzip(data)
+    url = direct_url(url)
+    files = data if folder else unpack(data)
     fingerprint = (
         sha("".join(k + sha(v) for k, v in sorted(files.items())).encode())
         if folder
@@ -314,12 +442,24 @@ def parse(filename, data, url="", tag=""):
         "release-assets.githubusercontent.com",
     ):
         url = ""
+    legacy = {}
+    if not project and not info:
+        # Older SDK mods store simple literal fields on the SDKMod class.
+        source_text = inner["__init__.py"][:65536].decode("utf-8-sig", errors="replace")
+        if "ModMenu.SDKMod" in source_text:
+            for field, _, value in re.findall(
+                r"""(?m)^[ \t]+(Name|Version)(?:\s*:\s*str)?\s*=\s*(['"])([^'"\r\n]{1,128})\2[ \t]*\r?$""",
+                source_text,
+            ):
+                legacy.setdefault(field, value)
     m = {
-        "name": str(info.get("name") or project.get("name") or module),
+        "name": str(
+            info.get("name") or project.get("name") or legacy.get("Name") or module
+        ),
         "module": module,
         "file": filename,
         "description": str(project.get("description", "")).strip(),
-        "version": str(project.get("version") or tag),
+        "version": str(project.get("version") or legacy.get("Version") or tag),
         "repo": "https://github.com/" + source if source else "",
         "url": url,
         "tag": tag,

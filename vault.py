@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 import tempfile
 import zipfile
 from contextlib import suppress
@@ -14,6 +15,8 @@ import packages as pkg
 
 
 def data_directory(module):
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "Data"
     folder = Path(module).resolve().parent
     # Updated Python files run under <installation>/Data/versions/vX.Y.Z.
     if (
@@ -55,7 +58,9 @@ def blank(app):
 
 
 def components(p):
-    return [p["loader"], p["patch"]] + [m["files"] for m in p["mods"].values()]
+    return [p["loader"], p["patch"], p.get("saved_settings", {})] + [
+        m["files"] for m in p["mods"].values()
+    ]
 
 
 def hashes(p):
@@ -100,6 +105,11 @@ def validate(p, app):
             if k.casefold() in seen or not re.fullmatch("[a-f0-9]{64}", v):
                 raise ValueError("Invalid or overlapping profile files.")
             seen.add(k.casefold())
+    if p.get("loader_removed") and (p["loader"] or p["sdk"] or p["enabled"]):
+        raise ValueError("Invalid removed loader state.")
+    for k in p.get("saved_settings", {}):
+        if not p.get("loader_removed") or not k.startswith("sdk_mods/settings/"):
+            raise ValueError("Invalid archived mod settings.")
     for k in p["loader"]:
         if not (
             k.startswith(("sdk_mods/", games.BIN + "Plugins/"))
@@ -420,12 +430,35 @@ class Vault:
             or k == "sdk_mods/settings/.gitignore"
         }
 
+    def remove_loader(self):
+        def edit(p):
+            settings = {
+                k: h
+                for k, h in p["loader"].items()
+                if k.startswith("sdk_mods/settings/")
+                and k != "sdk_mods/settings/.gitignore"
+            }
+            p.update(
+                loader={},
+                sdk="",
+                enabled=False,
+                loader_removed=True,
+                saved_settings=settings,
+            )
+
+        self.change(edit)
+
     def install(self, kind, version, files, enable=True):
         def edit(p):
             payload = self.store(files)
             if kind == "sdk":
-                for k, v in p["loader"].items():
-                    if k.startswith("sdk_mods/settings/") and k not in payload:
+                p.pop("loader_removed", None)
+                previous = p.pop("saved_settings", p["loader"])
+                for k, v in previous.items():
+                    if (
+                        k.startswith("sdk_mods/settings/")
+                        and k != "sdk_mods/settings/.gitignore"
+                    ):
                         payload[k] = v
                 p.update(loader=payload, sdk=version, enabled=enable)
             else:
@@ -463,22 +496,27 @@ class Vault:
                         continue
                     try:
                         games.checked(folder, f.name)
-                        is_zip = f.is_file() and f.suffix.lower() == ".zip"
-                        if not (f.is_dir() or is_zip or f.suffix.lower() == ".sdkmod"):
+                        is_archive = f.is_file() and f.suffix.lower() in (
+                            ".zip",
+                            ".rar",
+                        )
+                        if not (
+                            f.is_dir() or is_archive or f.suffix.lower() == ".sdkmod"
+                        ):
                             continue
                         if f.is_dir() and not (f / "__init__.py").is_file():
                             raise ValueError("missing __init__.py")
                         meta, files = pkg.local(f)
-                        if is_zip and meta["hash"] in p.get("scanned_zips", []):
+                        if is_archive and meta["hash"] in p.get("scanned_zips", []):
                             continue
                         name = meta["module"]
                         mod_id = name.casefold()
                         if mod_id in reserved:
                             continue
-                        if not is_zip and f.name not in (name, name + ".sdkmod"):
+                        if not is_archive and f.name not in (name, name + ".sdkmod"):
                             raise ValueError("package filename and module must match")
                         if (
-                            not is_zip
+                            not is_archive
                             and (folder / name).is_dir()
                             and (folder / (name + ".sdkmod")).is_file()
                         ):
@@ -499,13 +537,13 @@ class Vault:
                                     prior / (existing["module"] + ".sdkmod")
                                 ).exists():
                                     raise ValueError("another copy is already managed")
-                            elif is_zip:
+                            elif is_archive:
                                 raise ValueError("module is already managed")
                             if existing["module"] != name:
                                 raise ValueError("module name differs in case")
                         stored = self.store(files)
-                        if is_zip:
-                            # Expand one package just like Import mod. Keep the ZIP
+                        if is_archive:
+                            # Expand one package just like Import mod. Keep the archive
                             # as a source copy and remember its hash after import.
                             if any(
                                 games.checked(folder, part).exists()
@@ -555,8 +593,18 @@ class Vault:
                     raise ValueError(
                         "Downloaded module differs from original. Import it separately."
                     )
-                if k in p["mods"] and replace != k:
+                if replace is not None:
+                    if k not in p["mods"]:
+                        raise ValueError(
+                            "The original mod is no longer in this profile."
+                        )
+                    # Apply the previous selection in the same transaction that
+                    # deploys the new files. A disabled loader stays disabled.
+                    m["active"] = p["mods"][k]["active"]
+                elif k in p["mods"]:
                     raise ValueError("Already imported: " + m["module"])
+                else:
+                    m["active"] = False
                 m["files"] = self.store(files)
                 p["mods"][k] = m
 
