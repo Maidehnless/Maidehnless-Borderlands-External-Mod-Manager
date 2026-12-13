@@ -12,6 +12,37 @@ MBEMM simplifies downloading, installing, organising and updating mods without n
 
 Supports Steam installations on Windows.
 
+## Screenshots
+
+Select a screenshot to see it at full size. These examples show the Borderlands 2 profile in MBEMM v0.2.6.
+
+<table>
+  <tr>
+    <td rowspan="2" width="50%" align="center">
+      <strong>Mods</strong><br>
+      <a href="./screenshots/1.1.jpg"><img src="./screenshots/1.1.jpg" alt="Borderlands 2 profile with Available Mods on the left and Active Mods on the right"></a>
+    </td>
+    <td width="25%" align="center">
+      <strong>Mod Properties</strong><br>
+      <a href="./screenshots/1.2.jpg"><img src="./screenshots/1.2.jpg" alt="Loot Collision properties showing the version, GitHub repository and Redownload Mod button"></a>
+    </td>
+    <td width="25%" align="center">
+      <strong>Browse Mods</strong><br>
+      <a href="./screenshots/2.1.jpg"><img src="./screenshots/2.1.jpg" alt="Downloading Item Lights from the Willow2 Mod Database inside MBEMM"></a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <strong>Game Config</strong><br>
+      <a href="./screenshots/3.1.jpg"><img src="./screenshots/3.1.jpg" alt="Game directory detection, console key and optional DXVK patch settings"></a>
+    </td>
+    <td align="center">
+      <strong>Settings</strong><br>
+      <a href="./screenshots/3.2.jpg"><img src="./screenshots/3.2.jpg" alt="Profile backups, Willow2 loader controls and mod list export options"></a>
+    </td>
+  </tr>
+</table>
+
 ## Main Features
 
 ### Mod Management
